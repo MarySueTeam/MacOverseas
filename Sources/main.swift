@@ -226,6 +226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var recheckQwenBridgeOnReturn = false
     private var lastChecked = Date.distantPast
     private var refreshToken = 0
+    #if LAUNCHPAD_TEST
+    var lastLaunchedTarget: ScenarioLaunchTarget?
+    #endif
 
     init(defaults: UserDefaults = .standard, pasteboard: NSPasteboard = .general) {
         self.defaults = defaults
@@ -985,7 +988,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func showAIRouteGuideModal(originScenario: ScenarioID? = nil) {
         guard !checking, !busyOperation else { NSSound.beep(); return }
-        defaults.set(true, forKey: seenAIRouteGuideKey)
         let modalW: CGFloat = 544
         let modalH: CGFloat = 326
         let body = presentPopover(width: modalW, height: modalH)
@@ -1058,7 +1060,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             buttonSymbol: "bolt.shield.fill",
             primary: true
         ) { [weak self] in
-            self?.showQwenBridgeModal()
+            guard let self else { return }
+            self.defaults.set(true, forKey: self.seenAIRouteGuideKey)
+            self.showQwenBridgeModal()
         }
 
         let overseasTarget = originScenario ?? .appleIntelligence
@@ -1076,7 +1080,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             buttonSymbol: "globe",
             primary: false
         ) { [weak self] in
-            self?.openTile(overseasTarget, bypassRouteGuide: true)
+            guard let self else { return }
+            self.defaults.set(true, forKey: self.seenAIRouteGuideKey)
+            self.openTile(overseasTarget, bypassRouteGuide: true)
         }
     }
 
@@ -1126,7 +1132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func openTile(_ scenario: ScenarioID, bypassRouteGuide: Bool = false) {
+    private func openTile(_ scenario: ScenarioID, bypassRouteGuide: Bool = false, bypassBridgeCovered: Bool = false) {
         guard !checking, !busyOperation, let state else { NSSound.beep(); return }
         if !bypassRouteGuide
             && (scenario == .appleIntelligence || scenario == .chatgptExtension)
@@ -1135,13 +1141,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showAIRouteGuideModal(originScenario: scenario)
             return
         }
-        switch state.status(for: scenario) {
+        let tileStatus = state.status(for: scenario)
+        if tileStatus == .bridgeCovered && !bypassBridgeCovered {
+            let siriTarget = state.availableLaunchTarget(for: .appleIntelligence)
+            showNotice(
+                title: L("Apple 智能 · 桥接无需解锁", ja: "Apple Intelligence · 解除不要", en: "Apple Intelligence · Not Needed"),
+                details: L(
+                    "当前正在使用免关 SIP 千问桥接（国行 27.3+ 原生自带 Apple 智能），无需改区码或进恢复模式。\n\n仅当你想改走全套海外解锁时，再点下方切换（建议先在「安全回退」停用桥接）。",
+                    ja: "現在 SIP 不要の Qwen ブリッジで任意モデルを利用中のため、地域コード解除やリカバリ設定は不要です（中国版 27.3+ は標準で Apple Intelligence 対応）。\n\n海外フル解除へ切替えたい場合のみ下から続行してください。",
+                    en: "You're already on Zero-SIP Qwen Bridge (macOS 27.3+ China includes native Apple Intelligence), so no region unlock or Recovery Mode is needed.\n\nOnly continue below if you want to switch to the full overseas unlock."
+                ),
+                glyph: "checkmark.shield.fill",
+                tint: .systemGreen,
+                primaryTitle: siriTarget?.buttonTitle,
+                primaryAction: siriTarget.map { target in { [weak self] in self?.launchAvailableTarget(target) } },
+                secondaryTitle: L("仍要切海外版", ja: "海外版へ切替", en: "Switch to Overseas"),
+                secondaryAction: { [weak self] in self?.openTile(scenario, bypassRouteGuide: true, bypassBridgeCovered: true) }
+            )
+            return
+        }
+        switch tileStatus {
         case .checking:
             return
         case .bridgeRunning, .bridgeNeedsUpgrade, .bridgeNeedsQwen, .bridgeStopped, .bridgeReady, .bridgeOSOnly, .bridgeNotNeeded:
             openQwenBridgeTile()
             return
         case .available:
+            let launchTarget = state.availableLaunchTarget(for: scenario)
+            let launchAction: (() -> Void)? = launchTarget.map { target in
+                { [weak self] in self?.launchAvailableTarget(target) }
+            }
             if scenario == .appleIntelligence && state.shouldShowAppleCDNNotice {
                 let cdn = state.snapshot.probes.appleCDN
                 let spd = state.snapshot.appleCDNSpeedup
@@ -1174,6 +1203,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     details: state.availableNote(for: scenario) + extraNote,
                     glyph: "checkmark.circle.fill",
                     tint: .systemGreen,
+                    primaryTitle: launchTarget?.buttonTitle,
+                    primaryAction: launchAction,
                     secondaryTitle: secondaryLabel,
                     secondaryAction: { [weak self] in self?.showAppleCDNSpeedupModal() }
                 )
@@ -1189,7 +1220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     details: state.availableNote(for: scenario) + qbNote,
                     glyph: "checkmark.circle.fill",
                     tint: .systemGreen,
-                    secondaryTitle: L("管理千问桥接（免关 SIP）", ja: "Qwen ブリッジを管理", en: "Manage Qwen Bridge"),
+                    primaryTitle: launchTarget?.buttonTitle,
+                    primaryAction: launchAction,
+                    secondaryTitle: L("管理千问桥接", ja: "Qwen 橋を管理", en: "Manage Bridge"),
                     secondaryAction: { [weak self] in self?.showQwenBridgeModal() }
                 )
                 return
@@ -1199,6 +1232,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 details: state.availableNote(for: scenario),
                 glyph: "checkmark.circle.fill",
                 tint: .systemGreen,
+                primaryTitle: launchTarget?.buttonTitle,
+                primaryAction: launchAction,
                 secondaryTitle: L("遇到异常？交给 AI", ja: "不具合？AI で調査", en: "Issue? Ask AI"),
                 secondaryAction: { [weak self] in self?.copyTroubleshootingFallback(for: scenario) }
             )
@@ -1211,7 +1246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             )
         case .recovery:
             showRecoveryCard(state.snapshot)
-        case .remaining, .confirm:
+        case .remaining, .overseasRemaining, .confirm, .bridgeCovered:
             let todo = state.remainingSteps(for: scenario)
             guard let first = todo.first else { return }
             if scenario == .chatgptExtension
@@ -1246,11 +1281,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     qbTitle = L("免 SIP 换大模型", ja: "SIP 不要モデル切替", en: "Any AI (No SIP)")
                     qbSymbol = "bolt.shield.fill"
                 }
+                let needsRecoveryBrake = (action.destination == .builtInRecoveryGuide && !qb.installed)
+                let summaryText = needsRecoveryBrake
+                    ? L(
+                        "仅用免 SIP 桥接换 Siri 模型无需点此项，选左侧即可；仅解锁海外版需进恢复模式。",
+                        ja: "Siri モデル切替（ブリッジ）だけなら左を選択（本項目不要）。海外版フル解除のみリカバリ必要。",
+                        en: "Skip this for Zero-SIP Siri Bridge—pick left instead. Recovery Mode is only for full overseas unlock."
+                    )
+                    : action.summary
 
                 let body = presentPopover(width: 520, height: showCDNFooter ? 270 : 236)
                 body.place(NSImageView(image: scenario.launchIcon), 18, 16, 54, 54).imageScaling = .scaleProportionallyUpOrDown
                 body.addText(L("\(scenario.tileCaption) · 差 \(todo.count) 步", ja: "\(scenario.tileCaption) · 残り \(todo.count) 件", en: "\(scenario.tileCaption) · \(todo.count) Left"), 82, 16, 388, 24, size: 17, weight: .semibold, alignment: .left)
-                body.addText(action.summary + " " + progressText, 82, 42, 416, 48, size: 12.5, secondary: true, alignment: .left)
+                body.addText(summaryText + " " + progressText, 82, 42, 416, 48, size: 12.5, secondary: true, alignment: .left)
 
                 let qbTile = makeChoiceTile(qbTitle, symbol: qbSymbol, primary: true, symbolTint: nil) { [weak self] _ in
                     self?.showQwenBridgeModal()
@@ -1263,10 +1306,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let aiTile = makeChoiceTile(L("一键交给 AI 全搞定", ja: "AI におまかせ", en: "Fix with AI"), symbol: "sparkles", primary: false) { [weak self] _ in
                     self?.handoffToAI(scenario)
                 }
-                let ownLabel = (first.isManualCheckable && todo.count == 1)
-                    ? L("我花 30 秒自己点", ja: "30秒で自分で確認", en: "Confirm (30s)")
-                    : L("软件内直接搞定", ja: "アプリ内で直接設定", en: "Set Up In-App")
-                let ownTile = makeChoiceTile(ownLabel, symbol: "wand.and.stars", primary: false) { [weak self] _ in
+                let ownLabel: String
+                if first.isManualCheckable && todo.count == 1 {
+                    ownLabel = L("我花 30 秒自己点", ja: "30秒で自分で確認", en: "Confirm (30s)")
+                } else if needsRecoveryBrake {
+                    ownLabel = L("进恢复模式解锁", ja: "リカバリで解除", en: "Recovery Unlock")
+                } else {
+                    ownLabel = L("软件内直接搞定", ja: "アプリ内で直接設定", en: "Set Up In-App")
+                }
+                let ownTile = makeChoiceTile(ownLabel, symbol: needsRecoveryBrake ? "exclamationmark.shield" : "wand.and.stars", primary: false) { [weak self] _ in
                     self?.openManualStep(scenario)
                 }
 
@@ -1446,7 +1494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Built-In CH/A Recovery Guide & One-Click RegionSpoof Flow
 
     private func showRecoveryModeGuideModal(for scenario: ScenarioID) {
-        let body = presentPopover(width: 486, height: 304)
+        let offerBridgeEscape = (state?.snapshot.isEligibleForQwenBridgeUI == true && state?.snapshot.qwenBridge.installed != true)
+        let body = presentPopover(width: 486, height: offerBridgeEscape ? 344 : 304)
         body.addText(L("国行解锁前 · 恢复模式 3 步（仅需做 1 次）", ja: "中国本土版解除前 · リカバリモード 3 ステップ（初回のみ）", en: "Before CH/A Unlock · Recovery Mode (3 Steps)"), 34, 16, 418, 24, size: 15.5, weight: .semibold)
         let steps = L(
             """
@@ -1478,25 +1527,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             22, 190, 442, 32, size: 11.5, secondary: true, alignment: .left
         )
 
+        var actionY: CGFloat = 232
+        if offerBridgeEscape {
+            let bridgeBtn = LaunchActionButton(
+                L("只想给 Siri 换模型？无需关 SIP，点此改用免 SIP 桥接", ja: "Siri モデル切替だけ？リカバリ不要の SIP 不要ブリッジへ", en: "Just want Any AI for Siri? Skip Recovery → No-SIP Bridge"),
+                symbol: "bolt.shield.fill",
+                symbolTint: .systemGreen
+            ) { [weak self] _ in
+                self?.showQwenBridgeModal()
+            }
+            bridgeBtn.font = .systemFont(ofSize: 12, weight: .semibold)
+            body.place(bridgeBtn, 24, 228, 438, 30)
+            actionY = 266
+        }
+
         body.place(
             LaunchActionButton(L("复制恢复模式命令", ja: "リカバリ用コマンドをコピー", en: "Copy Recovery Command"), symbol: "doc.on.doc", primary: true) { [weak self] sender in
                 if self?.copyToPasteboard("csrutil enable --without kext") == true {
                     sender.title = L("已复制命令", ja: "コピー済み", en: "Command Copied")
                 }
             },
-            24, 232, 212, 34
+            24, actionY, 212, 34
         )
         body.place(
             LaunchActionButton(L("我已重启，重新检测", ja: "再起動済み・再診断", en: "Restarted, Recheck"), symbol: "arrow.clockwise") { [weak self] _ in
                 self?.refreshAll(resume: scenario)
             },
-            250, 232, 212, 34
+            250, actionY, 212, 34
         )
         body.place(
             LaunchActionButton(L("已完成上述 2 步？直接一键安装", ja: "手順 1・2 完了済み？直接導入する", en: "Steps 1–2 Done? Install Now"), symbol: "bolt.shield") { [weak self] _ in
                 self?.confirmAndRunRegionSpoof(.install, for: scenario)
             },
-            108, 270, 270, 24
+            108, actionY + 38, 270, 24
         )
     }
 
@@ -4245,6 +4308,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 )
             }
         }
+    }
+
+    private func launchAvailableTarget(_ target: ScenarioLaunchTarget) {
+        dismissOverlay()
+        #if LAUNCHPAD_TEST
+        lastLaunchedTarget = target
+        return
+        #else
+        switch target.action {
+        case .application(let path, let bundleID):
+            if FileManager.default.fileExists(atPath: path) {
+                openApplication(URL(fileURLWithPath: path))
+            } else if let bundleID, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                openApplication(appURL)
+            } else {
+                openApplication(URL(fileURLWithPath: path))
+            }
+        case .url(let urlString):
+            openExternalURL(urlString)
+        }
+        #endif
     }
 
     private func openExternalMacGPS() {

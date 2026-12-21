@@ -1293,6 +1293,22 @@ import QuartzCore
 
         // Verify "路线怎么选？" lightweight pill is shown ONLY on uncommitted 27.3 CH/A Mac, with zero overlap & zero truncation
         precondition(app.state?.shouldOfferAIRouteGuide == true, "uncommitted 27.3 CH/A Mac must enable shouldOfferAIRouteGuide")
+        precondition(tiles[0].status == .overseasRemaining(1) && tiles[0].status?.label == "海外差 1 步", "uncommitted 27.3 CH/A Apple Intelligence tile must show 海外差 N 步 to distinguish from Zero-SIP bridge")
+        let uncommittedBatchPrompt = app.state!.buildAIHandoff(for: nil) ?? ""
+        precondition(uncommittedBatchPrompt.contains("动手前先二选一确认") && uncommittedBatchPrompt.contains("免 SIP 千问桥接"), "batch AI handoff on uncommitted 27.3 CH/A must instruct AI to confirm Zero-SIP bridge before Recovery Mode")
+        let uncommittedCompactPrompt = app.state!.buildCompactAIHandoff(for: nil)
+        precondition(uncommittedCompactPrompt.contains("免 SIP 桥接") && uncommittedCompactPrompt.contains("切勿带我关 SIP"), "compact AI handoff on uncommitted 27.3 CH/A must warn AI not to disable SIP for Qwen Bridge")
+        let uncommittedSinglePrompt = CompanionPromptGenerator.aiDoItAllPrompt(snapshot: qwenCHLocked, focusScenario: .appleIntelligence, appVersion: "test")
+        precondition(uncommittedSinglePrompt.contains("27.3+ 国行动手前先问清楚") && uncommittedSinglePrompt.contains("Siri 使用任何模型"), "single AI handoff on uncommitted 27.3 CH/A must warn AI not to blindly push Recovery Mode")
+        for lang in [AppLanguage.zhHans, AppLanguage.ja, AppLanguage.en] {
+            AppLanguageManager.withLanguage(lang) {
+                let sFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+                for st in [LaunchTileStatus.overseasRemaining(4), LaunchTileStatus.bridgeCovered] {
+                    let tw = ceil((st.label as NSString).size(withAttributes: [.font: sFont]).width)
+                    precondition(tw + 14 <= 148, "tile status label truncated in \(lang): '\(st.label)' \(tw + 14)px > 148px")
+                }
+            }
+        }
         let routeGuideBtn = findButton("路线怎么选？", inside: grid)
         precondition(routeGuideBtn != nil && !routeGuideBtn!.isHidden && routeGuideBtn!.isEnabled, "27.3 CH/A uncommitted Mac must show 路线怎么选？ header pill")
         precondition(routeGuideBtn!.frame.maxX <= recoveryBtn.frame.minX - 6, "路线怎么选？ pill must not crowd recovery button")
@@ -1303,9 +1319,12 @@ import QuartzCore
             precondition(gtw <= gAvail + 1, "路线怎么选？ pill text truncated: \(gtw)px > \(gAvail)px")
         }
 
-        // First click on any AI tile (tiles[2] here) opens the 544x326 two-route comparison card once; choosing No-SIP leads straight to QwenBridge modal
+        // Dismissing the first-click two-route guide without choosing a route must NOT mark it as seen (prevents accidental Esc bypass)
+        tiles[0].performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 544 && app.overlay!.body.frame.height == 326, "First Apple Intelligence click on uncommitted 27.3 CH/A must open 544x326 two-route guide modal")
+        click("关闭")
         tiles[2].performClick(nil)
-        precondition(app.overlay != nil && app.overlay!.body.frame.width == 544 && app.overlay!.body.frame.height == 326, "First AI tile click on uncommitted 27.3 CH/A must open 544x326 two-route guide modal")
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 544 && app.overlay!.body.frame.height == 326, "Dismissing route guide without picking must keep showing the guide on next AI tile click")
         let pickNoSIPBtn = findButton("选免 SIP 路线", inside: app.overlay!.body)
         let pickOverseasBtn = findButton("选全套海外路线", inside: app.overlay!.body)
         precondition(pickNoSIPBtn != nil && pickOverseasBtn != nil, "Route guide modal must expose both 选免 SIP 路线 and 选全套海外路线 CTAs")
@@ -1323,13 +1342,23 @@ import QuartzCore
         precondition(app.overlay != nil && app.overlay!.body.frame.width == 544 && app.overlay!.body.frame.height == 326, "Header 路线怎么选？ pill must reopen 544x326 comparison card")
         findButton("选全套海外路线", inside: app.overlay!.body)!.performClick(nil)
         precondition(app.overlay != nil && app.overlay!.body.frame.width == 520, "选全套海外路线 must route into Apple Intelligence flow without looping guide")
+        // Verify Recovery Mode anti-stupid brake on 3-card modal AND on the 3-step Recovery Mode guide modal itself
+        let recChoiceTile = findButton("进恢复模式解锁", inside: app.overlay!.body)
+        precondition(recChoiceTile != nil, "Uncommitted 27.3 CH/A Apple Intelligence 3-card modal must label Recovery Mode cost explicitly")
+        recChoiceTile!.performClick(nil)
+        findButton("查看 3 步恢复模式引导", inside: app.overlay!.body)!.performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.height == 344, "27.3 CH/A Recovery Mode guide modal must include Zero-SIP bridge escape brake")
+        let escapeToBridgeBtn = findButton("只想给 Siri 换模型？无需关 SIP，点此改用免 SIP 桥接", inside: app.overlay!.body)
+        precondition(escapeToBridgeBtn != nil, "Recovery Mode guide modal must expose direct escape CTA to QwenBridge on 27.3 CH/A")
+        escapeToBridgeBtn!.performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 560 && app.overlay!.body.frame.height == 356, "Recovery Mode escape CTA must jump directly into QwenBridge modal")
         click("关闭")
 
-        // Verify trilingual (zh/ja/en) zero-truncation on route guide modal CTAs & header pill
-        for (lang, pillTitle, leftCTA, rightCTA, closeTitle) in [
-            (AppLanguage.zhHans, "路线怎么选？", "选免 SIP 路线", "选全套海外路线", "关闭"),
-            (AppLanguage.ja, "ルート比較", "SIP 不要ルートを選ぶ", "海外フル解除を選ぶ", "閉じる"),
-            (AppLanguage.en, "Compare Routes", "Use No-SIP Route", "Use Overseas Route", "Close"),
+        // Verify trilingual (zh/ja/en) zero-truncation on route guide modal CTAs, header pill, recovery brake tile & recovery escape CTA
+        for (lang, pillTitle, leftCTA, rightCTA, recTileTitle, escapeTitle, closeTitle) in [
+            (AppLanguage.zhHans, "路线怎么选？", "选免 SIP 路线", "选全套海外路线", "进恢复模式解锁", "只想给 Siri 换模型？无需关 SIP，点此改用免 SIP 桥接", "关闭"),
+            (AppLanguage.ja, "ルート比較", "SIP 不要ルートを選ぶ", "海外フル解除を選ぶ", "リカバリで解除", "Siri モデル切替だけ？リカバリ不要の SIP 不要ブリッジへ", "閉じる"),
+            (AppLanguage.en, "Compare Routes", "Use No-SIP Route", "Use Overseas Route", "Recovery Unlock", "Just want Any AI for Siri? Skip Recovery → No-SIP Bridge", "Close"),
         ] {
             AppLanguageManager.withLanguage(lang) {
                 app.showAIRouteGuideModal(originScenario: nil)
@@ -1344,6 +1373,27 @@ import QuartzCore
                 let pFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
                 let pTW = ceil((pillTitle as NSString).size(withAttributes: [.font: pFont]).width)
                 precondition(pTW + 14 + 28 <= 136, "route guide header pill width exceeded in \(lang): \(pillTitle)")
+                findButton(rightCTA, inside: body)!.performClick(nil)
+                guard let choiceBody = app.overlay?.body, let rBtn = findButton(recTileTitle, inside: choiceBody) else {
+                    fatalError("missing recovery choice tile '\(recTileTitle)' in \(lang)")
+                }
+                let rFont = rBtn.font ?? NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+                let rTW = ceil((rBtn.title as NSString).size(withAttributes: [.font: rFont]).width)
+                precondition(rTW <= rBtn.bounds.width - 18, "recovery choice tile truncated in \(lang): '\(recTileTitle)' \(rTW)px > \(rBtn.bounds.width - 18)px")
+                rBtn.performClick(nil)
+                let stepGuideTitles: [AppLanguage: String] = [
+                    .zhHans: "查看 3 步恢复模式引导",
+                    .ja: "リカバリ 3 ステップガイドを見る",
+                    .en: "View 3-Step Recovery Guide",
+                ]
+                findButton(stepGuideTitles[lang]!, inside: app.overlay!.body)!.performClick(nil)
+                guard let recBody = app.overlay?.body, let escBtn = findButton(escapeTitle, inside: recBody) else {
+                    fatalError("missing recovery escape CTA '\(escapeTitle)' in \(lang)")
+                }
+                let eFont = escBtn.font ?? NSFont.systemFont(ofSize: 12, weight: .semibold)
+                let eTW = ceil((escBtn.title as NSString).size(withAttributes: [.font: eFont]).width)
+                let eAvail = escBtn.bounds.width - 20 - (escBtn.image?.size.width ?? 0) - 5
+                precondition(eTW <= eAvail + 1, "recovery escape CTA truncated in \(lang): '\(escapeTitle)' \(eTW)px > \(eAvail)px")
                 click(closeTitle)
             }
         }
@@ -1351,7 +1401,7 @@ import QuartzCore
         tiles[1].performClick(nil)
         precondition(app.overlay != nil && app.overlay!.body.frame.width == 520 && app.overlay!.body.frame.height == 236, "27.3 ChatGPT tile modal should open in balanced 3-card 520x236 layout")
         let qbHeroTile = findButton("免 SIP 换大模型", inside: app.overlay!.body)
-        precondition(qbHeroTile != nil && findButton("一键交给 AI 全搞定", inside: app.overlay!.body) != nil && findButton("软件内直接搞定", inside: app.overlay!.body) != nil, "CH/A 27.3 Qwen-track ChatGPT modal must expose 3 equal first-class choice tiles including 免 SIP 换大模型")
+        precondition(qbHeroTile != nil && findButton("一键交给 AI 全搞定", inside: app.overlay!.body) != nil && findButton("进恢复模式解锁", inside: app.overlay!.body) != nil, "CH/A 27.3 Qwen-track ChatGPT modal must expose 3 equal first-class choice tiles including 免 SIP 换大模型 and 进恢复模式解锁")
         qbHeroTile!.performClick(nil)
         precondition(app.overlay != nil && app.overlay!.body.frame.width == 560 && app.overlay!.body.frame.height == 356, "QwenBridge modal should open at 560x356")
         precondition(findButton("启用免 SIP 千问桥接", inside: app.overlay!.body) != nil && findButton("测试连通（免密码）", inside: app.overlay!.body) != nil, "QwenBridge install modal buttons must be present")
@@ -1397,13 +1447,51 @@ import QuartzCore
         )
         let qwenBridgedState = LaunchpadState(snapshot: qwenBridgedSnap, manualConfirmed: ["gpt.step2"])
         precondition(qwenBridgedState.status(for: .chatgptExtension) == .available, "healthy zero-SIP QwenBridge must satisfy ChatGPT extension on CH/A 27.3 Mac")
+        precondition(qwenBridgedState.status(for: .appleIntelligence) == .bridgeCovered && !qwenBridgedState.pendingScenarios.contains(.appleIntelligence), "healthy zero-SIP QwenBridge must mark Apple Intelligence tile as bridgeCovered (桥接无需) and remove it from pendingScenarios")
         let bridgedReport = CompanionPromptGenerator.diagnosticReport(snapshot: qwenBridgedSnap, appVersion: "test")
         precondition(bridgedReport.contains("QwenBridge") && bridgedReport.contains("gpt-5.4"), "diagnostic report must include healthy QwenBridge status")
 
         app.apply(snapshot: qwenBridgedSnap, confirmed: ["gpt.step2"])
         rootView.layoutSubtreeIfNeeded()
+        precondition(tiles[0].status == .bridgeCovered && tiles[0].status?.label == "桥接无需", "Active QwenBridge must mark Apple Intelligence tile as 桥接无需 instead of orange pending")
         precondition(tiles[2].status == .bridgeRunning, "Active QwenBridge must show green 运行中 status on QwenBridge 27.3+ tile")
         precondition(app.state?.shouldOfferAIRouteGuide == false && routeGuideBtn!.isHidden, "Active QwenBridge must hide the 路线怎么选？ beginner pill")
+        // Clicking bridgeCovered Apple Intelligence tile offers Open Siri (primary) + Switch to Overseas escape hatch
+        app.lastLaunchedTarget = nil
+        tiles[0].performClick(nil)
+        precondition(app.overlay != nil && findButton("打开 Siri", inside: app.overlay!.body) != nil && findButton("仍要切海外版", inside: app.overlay!.body) != nil, "bridgeCovered Apple Intelligence notice must offer 打开 Siri and 仍要切海外版")
+        findButton("打开 Siri", inside: app.overlay!.body)!.performClick(nil)
+        precondition(app.overlay == nil && app.lastLaunchedTarget?.action == .application(path: "/System/Applications/Siri.app", bundleID: "com.apple.siri.launcher"), "Clicking 打开 Siri on bridgeCovered notice must launch Siri.app and dismiss overlay")
+        tiles[0].performClick(nil)
+        findButton("仍要切海外版", inside: app.overlay!.body)!.performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 520, "仍要切海外版 must still let user open the overseas flow")
+        click("关闭")
+
+        // Issue #28: Available scenarios expose one-click launch CTA (e.g. Apple News direct launch bypassing Spotlight) across zh/ja/en without button truncation
+        app.apply(snapshot: readySnap, confirmed: ["gpt.step2"])
+        rootView.layoutSubtreeIfNeeded()
+        app.lastLaunchedTarget = nil
+        tiles[3].performClick(nil) // Apple News
+        precondition(app.overlay != nil && findButton("打开 Apple News", inside: app.overlay!.body) != nil, "Available Apple News notice must expose 打开 Apple News button (Issue #28)")
+        findButton("打开 Apple News", inside: app.overlay!.body)!.performClick(nil)
+        precondition(app.overlay == nil && app.lastLaunchedTarget?.action == .application(path: "/System/Applications/News.app", bundleID: "com.apple.news"), "Clicking 打开 Apple News must launch /System/Applications/News.app directly")
+        precondition(app.state?.availableLaunchTarget(for: .chatgptExtension, chatGPTAppExists: true)?.action == .application(path: "/Applications/ChatGPT.app", bundleID: "com.openai.chat"))
+        precondition(app.state?.availableLaunchTarget(for: .chatgptExtension, chatGPTAppExists: false)?.action == .application(path: "/System/Applications/Siri.app", bundleID: "com.apple.siri.launcher"))
+        precondition(qwenBridgedState.availableLaunchTarget(for: .chatgptExtension, chatGPTAppExists: true)?.action == .application(path: "/System/Applications/Siri.app", bundleID: "com.apple.siri.launcher"))
+        for lang in [AppLanguage.zhHans, AppLanguage.ja, AppLanguage.en] {
+            AppLanguageManager.withLanguage(lang) {
+                for scenario in ScenarioID.launchpadTiles {
+                    guard let target = app.state?.availableLaunchTarget(for: scenario, chatGPTAppExists: true) else {
+                        fatalError("missing availableLaunchTarget for \(scenario) in \(lang)")
+                    }
+                    let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+                    let tw = ceil((target.buttonTitle as NSString).size(withAttributes: [.font: font]).width)
+                    precondition(tw <= 150, "availableLaunchTarget button truncated in \(lang) for \(scenario): '\(target.buttonTitle)' \(tw)px > 150px")
+                }
+            }
+        }
+        app.apply(snapshot: qwenBridgedSnap, confirmed: ["gpt.step2"])
+        rootView.layoutSubtreeIfNeeded()
         click("安全回退")
         precondition(app.overlay != nil && findButton("一键停用并清理千问桥接", inside: app.overlay!.body) != nil, "Recovery modal must expose 1-click QwenBridge uninstall button when installed")
         click("关闭")

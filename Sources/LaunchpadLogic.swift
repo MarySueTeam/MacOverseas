@@ -52,9 +52,11 @@ enum LaunchTileStatus: Equatable {
     case checking
     case available
     case remaining(Int)
+    case overseasRemaining(Int)
     case confirm
     case unsupported
     case recovery
+    case bridgeCovered
     case bridgeRunning
     case bridgeNeedsUpgrade
     case bridgeNeedsQwen
@@ -68,9 +70,11 @@ enum LaunchTileStatus: Equatable {
         case .checking: return L("检测中", ja: "診断中", en: "Checking")
         case .available: return L("已可用", ja: "利用可能", en: "Ready")
         case .remaining(let n): return L("差 \(n) 步", ja: "残り \(n) 件", en: n == 1 ? "1 step left" : "\(n) steps left")
+        case .overseasRemaining(let n): return L("海外差 \(n) 步", ja: "海外 残\(n)件", en: "Global · \(n) left")
         case .confirm: return L("待确认", ja: "要確認", en: "Confirm")
         case .unsupported: return L("暂不支持", ja: "非対応", en: "Unsupported")
         case .recovery: return L("一键还原", ja: "ワンクリック復元", en: "Restore")
+        case .bridgeCovered: return L("桥接无需", ja: "解除不要", en: "Not Needed")
         case .bridgeRunning: return L("运行中", ja: "稼働中", en: "Running")
         case .bridgeNeedsUpgrade: return L("需更新组件", ja: "更新あり", en: "Update Needed")
         case .bridgeNeedsQwen: return L("待开千问", ja: "Qwen 未有効", en: "Enable Qwen")
@@ -80,6 +84,16 @@ enum LaunchTileStatus: Equatable {
         case .bridgeNotNeeded: return L("外区无需", ja: "海外枠不要", en: "Not Needed")
         }
     }
+}
+
+struct ScenarioLaunchTarget: Equatable {
+    enum Action: Equatable {
+        case application(path: String, bundleID: String?)
+        case url(String)
+    }
+
+    let buttonTitle: String
+    let action: Action
 }
 
 struct LaunchNextAction: Equatable {
@@ -135,9 +149,19 @@ struct LaunchpadState {
         if scenario == .chatgptExtension && (!snapshot.isAppleSilicon || !snapshot.supportsChatGPTExtensionOS || snapshot.eligibility.isExternalBootDriveBlocked) {
             return .unsupported
         }
+        if scenario == .appleIntelligence
+            && snapshot.isOnQwenTrackOS
+            && snapshot.isChinaAITrackBlockingChatGPT
+            && !snapshot.hasRegionSpoofKext
+            && snapshot.qwenBridge.isHealthy {
+            return .bridgeCovered
+        }
         let todo = remainingSteps(for: scenario)
         if todo.isEmpty { return .available }
         if todo.allSatisfy(\.isManualCheckable) { return .confirm }
+        if scenario == .appleIntelligence && shouldOfferAIRouteGuide {
+            return .overseasRemaining(todo.count)
+        }
         return .remaining(todo.count)
     }
 
@@ -198,7 +222,7 @@ struct LaunchpadState {
     var pendingScenarios: [ScenarioID] {
         ScenarioID.launchpadTiles.filter {
             switch status(for: $0) {
-            case .remaining, .confirm: return true
+            case .remaining, .overseasRemaining, .confirm: return true
             default: return false
             }
         }
@@ -211,10 +235,68 @@ struct LaunchpadState {
         return "\(region) · \(exitText)\(betaTag)"
     }
 
+    func availableLaunchTarget(
+        for scenario: ScenarioID,
+        chatGPTAppExists: Bool = FileManager.default.fileExists(atPath: "/Applications/ChatGPT.app")
+    ) -> ScenarioLaunchTarget? {
+        switch scenario {
+        case .appleNews:
+            return ScenarioLaunchTarget(
+                buttonTitle: L("打开 Apple News", ja: "Apple News を開く", en: "Open Apple News"),
+                action: .application(path: "/System/Applications/News.app", bundleID: "com.apple.news")
+            )
+        case .intlMaps:
+            return ScenarioLaunchTarget(
+                buttonTitle: L("打开苹果地图", ja: "マップを開く", en: "Open Maps"),
+                action: .application(path: "/System/Applications/Maps.app", bundleID: "com.apple.Maps")
+            )
+        case .spotlightWeather:
+            return ScenarioLaunchTarget(
+                buttonTitle: L("打开天气", ja: "天気を開く", en: "Open Weather"),
+                action: .application(path: "/System/Applications/Weather.app", bundleID: "com.apple.weather")
+            )
+        case .mediaSuite:
+            return ScenarioLaunchTarget(
+                buttonTitle: L("打开 Apple TV", ja: "Apple TV を開く", en: "Open Apple TV"),
+                action: .application(path: "/System/Applications/TV.app", bundleID: "com.apple.TV")
+            )
+        case .appleIntelligence:
+            return ScenarioLaunchTarget(
+                buttonTitle: L("打开 Siri", ja: "Siri を開く", en: "Open Siri"),
+                action: .application(path: "/System/Applications/Siri.app", bundleID: "com.apple.siri.launcher")
+            )
+        case .chatgptExtension:
+            if chatGPTAppExists && !snapshot.qwenBridge.isHealthy {
+                return ScenarioLaunchTarget(
+                    buttonTitle: L("打开 ChatGPT", ja: "ChatGPT を開く", en: "Open ChatGPT"),
+                    action: .application(path: "/Applications/ChatGPT.app", bundleID: "com.openai.chat")
+                )
+            }
+            return ScenarioLaunchTarget(
+                buttonTitle: L("打开 Siri", ja: "Siri を開く", en: "Open Siri"),
+                action: .application(path: "/System/Applications/Siri.app", bundleID: "com.apple.siri.launcher")
+            )
+        case .privateRelay:
+            return ScenarioLaunchTarget(
+                buttonTitle: L("打开 iCloud 设置", ja: "iCloud 設定を開く", en: "Open iCloud Settings"),
+                action: .url("x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings")
+            )
+        case .devAndSafety:
+            return nil
+        }
+    }
+
     func availableNote(for scenario: ScenarioID) -> String {
         let betaNote = snapshot.isBetaOS
             ? L("（当前为测试版系统，每次 Beta 升级前建议先在「安全回退」还原定位，升级后如区码掉线再点一次刷新即可。）", ja: "（Beta 版 macOS です。Beta 更新前に「安全な復元」で位置を戻し、更新後に必要なら再更新してください。）", en: " (You're on a macOS beta. Restore location in Restore before beta updates, and refresh afterward if region spoofing resets.)")
             : ""
+        if scenario == .appleNews {
+            return L(
+                "各项条件都已满足，点下方按钮直接打开即可（若聚焦搜不到属正常，从这里一键启动）。\(betaNote)",
+                ja: "すべての条件を満たしています。下のボタンから直接起動できます（Spotlight に出ない場合もここから開けます）。\(betaNote)",
+                en: "All requirements are met—open Apple News directly below (handy if Spotlight hasn't indexed it yet).\(betaNote)"
+            )
+        }
         if scenario == .appleIntelligence && snapshot.eligibility.americiumLinwoodBlocked {
             return L(
                 "基础 Apple 智能已可用（写作工具 / 图乐园 / 照片消除）。新版 LLM Siri 灰度门由苹果服务端逐步开放。\(betaNote)",
@@ -699,8 +781,15 @@ struct LaunchpadState {
         let needsRegionSpoof = scenes.contains { scene in
             remainingSteps(for: scene).contains { $0.id == "ai.step1" } && snapshot.regionClass.isChinaMainland
         }
-        let sipPolicy = needsRegionSpoof
+        let routeChoicePrefix = (needsRegionSpoof && shouldOfferAIRouteGuide)
             ? L(
+                "【动手前先二选一确认】当前为 macOS 27.3+ 国行千问轨：如果用户只需给 Siri 换任意大模型（Claude / GPT / DeepSeek 等），**切勿带用户进恢复模式或改 SIP**，直接让用户在 Mac解锁助手首页点「Siri 使用任何模型」启用免 SIP 千问桥接即可（保留 iOS App）；仅当用户明确要全套海外版（含海外 Apple 智能 / 原生 ChatGPT / Apple News / 国际地图）时才继续下面恢复模式流程。",
+                ja: "【実行前にまずルート確認】macOS 27.3+ 中国本土枠です。Siri のモデル切替（Claude / GPT / DeepSeek 等）だけが目的の場合、**リカバリや SIP 変更は不要**です（ホームの「Siri で任意モデル」から SIP 不要ブリッジを使用）。海外フル解除を希望する場合のみ以下の手順へ進んでください。",
+                en: "[Confirm Route First] This is a macOS 27.3+ China Qwen-track Mac. If the user only wants Any AI for Siri (Claude / GPT / DeepSeek, etc.), **do NOT enter Recovery Mode or touch SIP**—direct them to the \"Any AI for Siri\" Zero-SIP Qwen Bridge tile instead (keeps iOS apps). Proceed with Recovery Mode below only if they explicitly want the full overseas unlock."
+            ) + " "
+            : ""
+        let sipPolicy = needsRegionSpoof
+            ? routeChoicePrefix + L(
                 "涉及国行 CH/A 解锁 Apple 智能：Mac解锁助手已内置 `enableMacosAI`（`RegionSpoof.kext`，Apache-2.0）；只需带我在恢复模式放行第三方内核扩展 + `csrutil enable --without kext`，重启回桌面后直接在软件里点「一键安装国行区码解锁」即可（提前告知副作用：无法运行 iOS App，可随时在安全回退一键卸载）。",
                 ja: "中国本土版 CH/A の Apple Intelligence 解除を含みます：MacOverseas に `enableMacosAI`（`RegionSpoof.kext`, Apache-2.0）が内蔵されています。リカバリモードでサードパーティ製カーネル拡張許可＋`csrutil enable --without kext` を行い、再起動後にアプリ内でワンクリック導入してください（副作用：iOS アプリが動作不可になりますが、いつでも復元可能です）。",
                 en: "Includes Mainland China (CH/A) Apple Intelligence unlock: MacOverseas bundles `enableMacosAI` (`RegionSpoof.kext`, Apache-2.0). Guide me to allow third-party kernel extensions and run `csrutil enable --without kext` in Recovery Mode, then click \"Install Region Unlock\" in the app after rebooting (note: iOS apps won't run while active; removable anytime via Restore)."
@@ -812,6 +901,13 @@ struct LaunchpadState {
         let s = snapshot
         let p = s.probes
         let comb = s.countrydCombined.isEmpty ? "none" : s.countrydCombined.joined(separator: ",")
+        let bridgeReminder = (shouldOfferAIRouteGuide && scenes.contains { $0 == .appleIntelligence || $0 == .chatgptExtension })
+            ? L(
+                "27.3+ 国行若只需 Siri 换任意模型，先引导用软件内「Siri 使用任何模型」免 SIP 桥接，切勿带我关 SIP；",
+                ja: "27.3+ 中国本土版で Siri モデル切替だけが目的なら SIP 不要ブリッジを案内し、SIP 変更はしないでください。",
+                en: "On macOS 27.3+ China, confirm first: if I only want Any AI for Siri, use the in-app Zero-SIP bridge instead of disabling SIP. "
+            )
+            : ""
         return L(
             """
             帮我在这台 Mac 上搞定「\(names)」（跳过已完成项，改前先备份并征得我同意，严禁删 /var/db/mac-location-preferences-probe/）：
@@ -821,7 +917,7 @@ struct LaunchpadState {
             - 机型/区码：\(s.hardwareModel) | \(s.regionClass.shortBadge) | SIP kext放行=\(s.sip.kextSigningDisabled) | RegionSpoof=\(s.hasRegionSpoofKext) | AMFI绕过=\(s.amfiBypassDetected)
             - 网络：\(p.proxyMode.shortLabel) | 客户端=\(s.detectedProxyAppName ?? "未知") | pep/gcc=\(p.pepGcc ?? "fail") | MITM=\(p.appleMITMDetected) | Siri=\(p.siri.reportCode) | PCC=\(p.pccRelay.reportCode) | ChatGPT=\(p.chatgpt.reportCode) | 模型CDN=\(p.appleCDN.status.shortText)
             - 地区/定位：AppleLocale=\(s.localeIdentifier) | countryd=\(comb)(\(s.countrydLocked ? "锁" : "未锁")) | 地图源=\(s.tileGroupStatus.label)
-            - 说明：Mac解锁助手已内置定位引擎与国行 enableMacosAI 解锁；如需改代理请先查真实配置与分组名再置顶规则，每步用大白话告诉我点哪里。
+            - 说明：\(bridgeReminder)Mac解锁助手已内置定位引擎与国行 enableMacosAI 解锁；如需改代理请先查真实配置与分组名再置顶规则，每步用大白话告诉我点哪里。
             """,
             ja: """
             この Mac で「\(names)」を設定したいです（完了項目はスキップ、変更前にバックアップと承認必須、/var/db/mac-location-preferences-probe/ は削除厳禁）：
@@ -831,7 +927,7 @@ struct LaunchpadState {
             - 機種/地域：\(s.hardwareModel) | \(s.regionClass.shortBadge) | SIP kext許可=\(s.sip.kextSigningDisabled) | RegionSpoof=\(s.hasRegionSpoofKext) | AMFI回避=\(s.amfiBypassDetected)
             - 回線：\(p.proxyMode.shortLabel) | クライアント=\(s.detectedProxyAppName ?? "不明") | pep/gcc=\(p.pepGcc ?? "fail") | MITM=\(p.appleMITMDetected) | Siri=\(p.siri.reportCode) | PCC=\(p.pccRelay.reportCode) | ChatGPT=\(p.chatgpt.reportCode) | CDN=\(p.appleCDN.status.shortText)
             - 地域/位置：AppleLocale=\(s.localeIdentifier) | countryd=\(comb)(\(s.countrydLocked ? "ロック済" : "未ロック")) | マップ=\(s.tileGroupStatus.label)
-            - 補足：MacOverseas は位置エンジンと enableMacosAI を内蔵しています。プロキシ編集時は実設定とグループ名を確認し、手順は短い日本語で案内してください。
+            - 補足：\(bridgeReminder)MacOverseas は位置エンジンと enableMacosAI を内蔵しています。プロキシ編集時は実設定とグループ名を確認し、手順は短い日本語で案内してください。
             """,
             en: """
             Help me set up "\(names)" on this Mac (skip completed items, back up and ask approval before changes, never delete /var/db/mac-location-preferences-probe/):
@@ -840,8 +936,8 @@ struct LaunchpadState {
             Sanitized summary:
             - Model/Region: \(s.hardwareModel) | \(s.regionClass.shortBadge) | SIP kextAllowed=\(s.sip.kextSigningDisabled) | RegionSpoof=\(s.hasRegionSpoofKext) | AMFIBypass=\(s.amfiBypassDetected)
             - Network: \(p.proxyMode.shortLabel) | Client=\(s.detectedProxyAppName ?? "unknown") | pep/gcc=\(p.pepGcc ?? "fail") | MITM=\(p.appleMITMDetected) | Siri=\(p.siri.reportCode) | PCC=\(p.pccRelay.reportCode) | ChatGPT=\(p.chatgpt.reportCode) | CDN=\(p.appleCDN.status.shortText)
-            - Locale/Location: AppleLocale=\(s.localeIdentifier) | countryd=\(comb)(\(s.countrydLocked ? "locked" : "unlocked")) | Maps=\(s.tileGroupStatus.label)
-            - Note: MacOverseas bundles a built-in location engine and enableMacosAI. Check actual proxy configs and group names before pinning rules, and guide me in plain English one step at a time.
+            - Locale/Location: \(s.localeIdentifier) | countryd=\(comb)(\(s.countrydLocked ? "locked" : "unlocked")) | Maps=\(s.tileGroupStatus.label)
+            - Note: \(bridgeReminder)MacOverseas bundles a built-in location engine and enableMacosAI. Check actual proxy configs and group names before pinning rules, and guide me in plain English one step at a time.
             """
         )
     }
@@ -910,7 +1006,7 @@ enum StarPromptCoordinator {
         let aiNowReady = (aiStatus == .available)
         let aiNowPending: Bool
         switch aiStatus {
-        case .remaining, .confirm: aiNowPending = true
+        case .remaining, .overseasRemaining, .confirm: aiNowPending = true
         default: aiNowPending = false
         }
         let allNowReady = current.pendingScenarios.isEmpty
@@ -920,7 +1016,7 @@ enum StarPromptCoordinator {
             if flags.seenAIPending { return true }
             guard let prev = previous else { return false }
             switch prev.status(for: .appleIntelligence) {
-            case .remaining, .confirm: return true
+            case .remaining, .overseasRemaining, .confirm: return true
             default: return false
             }
         }()

@@ -4649,7 +4649,20 @@ enum CompanionPromptGenerator {
         }()
 
         let report = diagnosticReport(snapshot: s, appVersion: appVersion)
+        let offerBridgeConfirm = (focusScenario == .appleIntelligence || focusScenario == .chatgptExtension)
+            && s.isAppleSilicon
+            && s.isOnQwenTrackOS
+            && s.isChinaAITrackBlockingChatGPT
+            && !s.qwenBridge.installed
+            && !s.hasRegionSpoofKext
         let sipNote = focusScenario.sipRequirementLabel
+            + (offerBridgeConfirm
+                ? L(
+                    "；【27.3+ 国行动手前先问清楚】若只需给 Siri 换任意大模型，请直接引导用户在软件首页点「Siri 使用任何模型」启用免 SIP 千问桥接，不要带用户进恢复模式或改 SIP",
+                    ja: "（27.3+ 中国本土版：Siri モデル切替だけが目的ならリカバリや SIP 変更は不要。ホームの「Siri で任意モデル」を案内してください）",
+                    en: " (macOS 27.3+ China: confirm first—if the user only wants Any AI for Siri, direct them to the Zero-SIP \"Any AI for Siri\" bridge tile instead of Recovery Mode / SIP changes)"
+                )
+                : "")
 
         return L(
             """
