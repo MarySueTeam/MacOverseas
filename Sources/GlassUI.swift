@@ -280,8 +280,9 @@ final class GlassBadgePill: NSView {
         GlassMotion.breathe(label.layer, active: isLoading)
     }
 
-    func update(text: String, tint: NSColor, width: ClosedRange<CGFloat>, centered: Bool = false) {
-        guard text != label.stringValue || tint != tintColor else { return }
+    @discardableResult
+    func update(text: String, tint: NSColor, width: ClosedRange<CGFloat>, centered: Bool = false) -> CGFloat {
+        guard text != label.stringValue || tint != tintColor else { return frame.width }
         GlassMotion.crossfade(self)
         label.stringValue = text
         label.textColor = tint
@@ -297,6 +298,7 @@ final class GlassBadgePill: NSView {
         } else {
             frame = target
         }
+        return target.width
     }
 
     override func viewDidChangeEffectiveAppearance() {

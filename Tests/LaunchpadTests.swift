@@ -1291,9 +1291,62 @@ import QuartzCore
             precondition(textW <= availW + 1, "zh header button truncated: '\(hdrBtn.title)' needs \(textW)px > \(availW)px")
         }
 
+        // Verify "路线怎么选？" lightweight pill is shown ONLY on uncommitted 27.3 CH/A Mac, with zero overlap & zero truncation
+        precondition(app.state?.shouldOfferAIRouteGuide == true, "uncommitted 27.3 CH/A Mac must enable shouldOfferAIRouteGuide")
+        let routeGuideBtn = findButton("路线怎么选？", inside: grid)
+        precondition(routeGuideBtn != nil && !routeGuideBtn!.isHidden && routeGuideBtn!.isEnabled, "27.3 CH/A uncommitted Mac must show 路线怎么选？ header pill")
+        precondition(routeGuideBtn!.frame.maxX <= recoveryBtn.frame.minX - 6, "路线怎么选？ pill must not crowd recovery button")
+        do {
+            let gf = routeGuideBtn!.font ?? NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            let gtw = ceil((routeGuideBtn!.title as NSString).size(withAttributes: [.font: gf]).width)
+            let gAvail = routeGuideBtn!.bounds.width - 20 - (routeGuideBtn!.image?.size.width ?? 0) - 5
+            precondition(gtw <= gAvail + 1, "路线怎么选？ pill text truncated: \(gtw)px > \(gAvail)px")
+        }
+
+        // First click on any AI tile (tiles[2] here) opens the 544x326 two-route comparison card once; choosing No-SIP leads straight to QwenBridge modal
         tiles[2].performClick(nil)
-        precondition(app.overlay != nil && app.overlay!.body.frame.width == 560 && app.overlay!.body.frame.height == 356, "QwenBridge 27.3+ tile must open 560x356 QwenBridge modal directly on 27.3 CH/A")
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 544 && app.overlay!.body.frame.height == 326, "First AI tile click on uncommitted 27.3 CH/A must open 544x326 two-route guide modal")
+        let pickNoSIPBtn = findButton("选免 SIP 路线", inside: app.overlay!.body)
+        let pickOverseasBtn = findButton("选全套海外路线", inside: app.overlay!.body)
+        precondition(pickNoSIPBtn != nil && pickOverseasBtn != nil, "Route guide modal must expose both 选免 SIP 路线 and 选全套海外路线 CTAs")
+        pickNoSIPBtn!.performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 560 && app.overlay!.body.frame.height == 356, "选免 SIP 路线 must route straight to 560x356 QwenBridge modal")
         click("关闭")
+
+        // Second click on tiles[2] opens QwenBridge modal directly without re-showing the one-time route guide
+        tiles[2].performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 560 && app.overlay!.body.frame.height == 356, "Subsequent QwenBridge 27.3+ tile click must open 560x356 QwenBridge modal directly")
+        click("关闭")
+
+        // Clicking 路线怎么选？ header pill reopens the comparison card anytime, and 选全套海外路线 routes into Apple Intelligence flow
+        routeGuideBtn!.performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 544 && app.overlay!.body.frame.height == 326, "Header 路线怎么选？ pill must reopen 544x326 comparison card")
+        findButton("选全套海外路线", inside: app.overlay!.body)!.performClick(nil)
+        precondition(app.overlay != nil && app.overlay!.body.frame.width == 520, "选全套海外路线 must route into Apple Intelligence flow without looping guide")
+        click("关闭")
+
+        // Verify trilingual (zh/ja/en) zero-truncation on route guide modal CTAs & header pill
+        for (lang, pillTitle, leftCTA, rightCTA, closeTitle) in [
+            (AppLanguage.zhHans, "路线怎么选？", "选免 SIP 路线", "选全套海外路线", "关闭"),
+            (AppLanguage.ja, "ルート比較", "SIP 不要ルートを選ぶ", "海外フル解除を選ぶ", "閉じる"),
+            (AppLanguage.en, "Compare Routes", "Use No-SIP Route", "Use Overseas Route", "Close"),
+        ] {
+            AppLanguageManager.withLanguage(lang) {
+                app.showAIRouteGuideModal(originScenario: nil)
+                guard let body = app.overlay?.body else { fatalError("expected route guide modal in \(lang)") }
+                for ctaTitle in [leftCTA, rightCTA] {
+                    guard let btn = findButton(ctaTitle, inside: body) else { fatalError("missing CTA '\(ctaTitle)' in \(lang)") }
+                    let font = btn.font ?? NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+                    let tw = ceil((btn.title as NSString).size(withAttributes: [.font: font]).width)
+                    let avail = btn.bounds.width - 20 - (btn.image?.size.width ?? 0) - 5
+                    precondition(tw <= avail + 1, "route guide CTA truncated in \(lang): '\(ctaTitle)' \(tw)px > \(avail)px")
+                }
+                let pFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+                let pTW = ceil((pillTitle as NSString).size(withAttributes: [.font: pFont]).width)
+                precondition(pTW + 14 + 28 <= 136, "route guide header pill width exceeded in \(lang): \(pillTitle)")
+                click(closeTitle)
+            }
+        }
 
         tiles[1].performClick(nil)
         precondition(app.overlay != nil && app.overlay!.body.frame.width == 520 && app.overlay!.body.frame.height == 236, "27.3 ChatGPT tile modal should open in balanced 3-card 520x236 layout")
@@ -1350,6 +1403,7 @@ import QuartzCore
         app.apply(snapshot: qwenBridgedSnap, confirmed: ["gpt.step2"])
         rootView.layoutSubtreeIfNeeded()
         precondition(tiles[2].status == .bridgeRunning, "Active QwenBridge must show green 运行中 status on QwenBridge 27.3+ tile")
+        precondition(app.state?.shouldOfferAIRouteGuide == false && routeGuideBtn!.isHidden, "Active QwenBridge must hide the 路线怎么选？ beginner pill")
         click("安全回退")
         precondition(app.overlay != nil && findButton("一键停用并清理千问桥接", inside: app.overlay!.body) != nil, "Recovery modal must expose 1-click QwenBridge uninstall button when installed")
         click("关闭")

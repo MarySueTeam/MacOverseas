@@ -141,6 +141,16 @@ struct LaunchpadState {
         return .remaining(todo.count)
     }
 
+    /// True for macOS 27.3+ China Qwen-track Apple Silicon Macs that haven't committed to either route yet
+    /// (neither zero-SIP QwenBridge nor RegionSpoof kext installed), where a concise 2-route comparison helps beginners.
+    var shouldOfferAIRouteGuide: Bool {
+        snapshot.isAppleSilicon
+            && snapshot.isOnQwenTrackOS
+            && snapshot.isChinaAITrackBlockingChatGPT
+            && !snapshot.qwenBridge.installed
+            && !snapshot.hasRegionSpoofKext
+    }
+
     func status(forTile tile: LaunchpadTileID) -> LaunchTileStatus {
         if let scenario = tile.scenario {
             return status(for: scenario)

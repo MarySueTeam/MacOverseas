@@ -5,6 +5,26 @@ All notable changes to **Mac解锁助手（MacOverseas）** are documented in th
 ## [Unreleased]
 
 ### 更新内容
+- **新增 macOS 27.3+ 国行萌新「两条 AI 路线怎么选」按需对比引导（零首次启动强弹、三语防截断）**：
+  - **严格零打扰触发条件**：新增 `LaunchpadState.shouldOfferAIRouteGuide`，仅对 **Apple Silicon + macOS 27.3+ 国行千问轨且尚未安装千问桥接或 `RegionSpoof`** 的新机启用（海外机、macOS 15–26、Intel 与已配置用户完全不可见）。
+  - **首页轻量入口 + 首点 AI 瓷砖一次对比**：保持首页零启动弹窗直达；在状态胶囊右侧紧贴展示轻量 **「路线怎么选？」/「ルート比較」/「Compare Routes」** 入口（同步收进「更多 `…`」菜单），且萌新首次点击 **Apple 智能 / ChatGPT 扩展 / Siri 使用任何模型** 任一瓷砖时弹出一次 **544×326 液态玻璃二选一对比卡**（清晰对比「推荐 · 免关 SIP 千问换任意模型」与「进阶 · 恢复模式全套海外解锁」的收益、代价及可随时经「安全回退 `⌘0`」互换），点选后直达对应配置流程，后续点击不再重复打扰。
+
+### 修改内容
+- `Sources/LaunchpadLogic.swift`：新增 `LaunchpadState.shouldOfferAIRouteGuide`。
+- `Sources/GlassUI.swift`：`GlassBadgePill.update` 返回计算后的目标宽度以便右侧胶囊零抖动精准对齐。
+- `Sources/main.swift`：新增首页按需 `routeGuideButton`、更多菜单入口、`showAIRouteGuideModal(originScenario:)` 三语二选一对比卡与 `seenAIRouteGuideV13` 单次触发持久化。
+- `Tests/LaunchpadTests.swift`（`HIGH-RISK`）：新增首页胶囊显隐/防重叠、首次点击 AI 瓷砖弹对比卡、二次点击直达、选路跳转及中/日/英三语像素宽度零截断回归单测。
+- `CHANGELOG.md`：记录本轮萌新路线引导功能与验证方式。
+
+### 原因与踩坑
+- 在 macOS 27.3+ 国行 Mac 上，首页同时展示「Apple 智能（海外轨差 4 步）」「ChatGPT 扩展」与「Siri 使用任何模型（免 SIP 可用）」，新手容易误以为要全部点绿而把两条互斥路线混装；采用「零首次强弹 + 首次点击 AI 瓷砖弹二选一对比卡」既守住 `v1.2.1` 零骚扰弹窗品味，又能让新手一步选对路线并明确随时可逆。
+
+### 验证方式
+- 运行 `bash build.sh /tmp/MacOverseas-routeguide-verify.app`（26 项核心/JS + 10 项 QwenBridge + 全量 Launchpad 三语零截断 UI 单测 + Universal 2 验签）与 `python3 Tools/loop/audit_repo.py --ci` 全量通过。
+
+---
+
+### 更新内容
 - **全量发布前高危隐患修复与千问桥接生产级加固（4 项 P0 阻断 + 全用户核心 P1 + 千问桥接全量 P1 加固）**：
   - **P0-1 `/private/etc/hosts` 零擦空与原子锁写**：`QwenBridgeHostsBlock` 改用无损字节读取（UTF-8 失败自动降级 ISO-Latin-1，绝不再以 `?? ""` 清空非 UTF-8 hosts），兼容 CRLF 行尾并仅移除成对 `BEGIN...END` 块防孤立标记删光尾部；`QwenBridgeMain` 重写 `writeAtomic` 为 POSIX `open(..., O_EXCL|O_NOFOLLOW)` + `fsync` + 目录 `fsync` 并加 `flock` 锁；同步修复旧 CDN 还原脚本 `grep -v || true` 吞错截空 `/etc/hosts` 的风险。
   - **P0-2 杜绝 3 条跨厂商/跨中转 API Key 泄漏链**：`QwenBridgeConfig.resolvedImageTarget()` 与 `mergedPreservingSecrets()` 协议层严禁跨厂商/跨 Host 复用或继承旧 Key；`QwenBridgeClientKeyStore` 改用 POSIX `0600` 原子写入且 `.custom` 严格按 `custom|<normalizedURL>` 隔离；千问弹窗切换服务商/自定义中转 URL 时不再把旧密钥发往新地址，跨厂商绘图强制使用对应厂商独立 Key 并保留 `imageBaseURL`。

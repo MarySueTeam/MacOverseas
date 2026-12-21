@@ -89,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let seenAnyPendingKey = "seenAnyPendingV12"
     private let promptedAIUnlockedKey = "promptedAIUnlockedV12"
     private let promptedAllUnlockedKey = "promptedAllUnlockedV12"
+    private let seenAIRouteGuideKey = "seenAIRouteGuideV13"
     private let windowFrameName = "MacOverseasLaunchpadWindowV11"
 
     private var starFlags: StarPromptFlags {
@@ -198,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var heading: NSTextField!
     private var statusBadge: GlassBadgePill!
+    private var routeGuideButton: LaunchActionButton!
     private var recoveryButton: LaunchActionButton!
     private var batchAIButton: LaunchActionButton!
     private var macGPSButton: LaunchActionButton!
@@ -423,6 +425,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         grid.place(statusBadge, 28, 80, 110, 20)
         statusBadge.setLoading(true)
 
+        routeGuideButton = grid.place(
+            LaunchActionButton(
+                L("路线怎么选？", ja: "ルート比較", en: "Compare Routes"),
+                symbol: "arrow.triangle.branch",
+                symbolTint: .controlAccentColor
+            ) { [weak self] _ in
+                self?.showAIRouteGuideModal(originScenario: nil)
+            },
+            146, 80, 108, 20
+        )
+        routeGuideButton.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        routeGuideButton.toolTip = L(
+            "对比「免关 SIP 千问换任意模型」与「恢复模式全套海外解锁」两条路线，随时可互换",
+            ja: "「SIP 不要 Qwen 橋」と「リカバリ海外フル解除」の 2 ルートを比較（いつでも切替可）",
+            en: "Compare the Zero-SIP Qwen Bridge route vs. the Full Overseas Recovery route (switchable anytime)"
+        )
+        routeGuideButton.isHidden = true
+        routeGuideButton.isEnabled = false
+
         recoveryButton = grid.place(
             LaunchActionButton(L("安全回退", ja: "安全な復元", en: "Restore"), symbol: "arrow.counterclockwise", symbolTint: .secondaryLabelColor) { [weak self] _ in
                 self?.openRecoveryCard()
@@ -560,6 +581,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ja: "未完了ステップをまとめてコピーし、PC 上の AI へワンクリックで依頼 (⇧⌘P)",
             en: "Bundle all remaining steps and hand off to your AI assistant in one click (⇧⌘P)"
         )
+        routeGuideButton?.updateAppearance(title: L("路线怎么选？", ja: "ルート比較", en: "Compare Routes"))
+        routeGuideButton?.toolTip = L(
+            "对比「免关 SIP 千问换任意模型」与「恢复模式全套海外解锁」两条路线，随时可互换",
+            ja: "「SIP 不要 Qwen 橋」と「リカバリ海外フル解除」の 2 ルートを比較（いつでも切替可）",
+            en: "Compare the Zero-SIP Qwen Bridge route vs. the Full Overseas Recovery route (switchable anytime)"
+        )
         for tile in tiles.values { tile.refreshLocalization() }
         setupMainMenu()
 
@@ -657,6 +684,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 menu.addItem(MenuClosureItem(L("千问借壳换大模型（免关 SIP · 27.3+）…", ja: "Qwen ブリッジでモデル切替（SIP 不要 · 27.3+）…", en: "Qwen Bridge: Any AI Model (No SIP · 27.3+)…")) { [weak self] in
                     self?.showQwenBridgeModal()
                 })
+                menu.addItem(MenuClosureItem(L("路线怎么选（免 SIP vs 全套海外）…", ja: "2つのAIルートの選び方…", en: "Compare AI Routes (No SIP vs. Full Overseas)…")) { [weak self] in
+                    self?.showAIRouteGuideModal(originScenario: nil)
+                })
             }
             menu.addItem(MenuClosureItem(L("查看脱敏体检详情", ja: "匿名化診断レポートを表示", en: "View Redacted Diagnostic Report")) { [weak self] in
                 self?.showDocument(title: L("脱敏体检详情（不含坐标与 IP）", ja: "匿名化診断レポート（座標・実IPなし）", en: "Redacted Report (No Coordinates or IP)"), text: state.sanitizedReport)
@@ -693,6 +723,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recoveryButton.isEnabled = false
         batchAIButton.isEnabled = false
         batchAIButton.setVisible(false)
+        routeGuideButton.isEnabled = false
+        routeGuideButton.isHidden = true
         layoutHeaderActions(hasPending: false)
         cleanlinessButton.isEnabled = false
         cleanlinessButton.setLoading(true)
@@ -796,7 +828,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ? .systemOrange
             : (snapshot.regionClass.isChinaMainland ? .controlAccentColor : .systemGreen)
         statusBadge.setLoading(false)
-        statusBadge.update(text: nextState.compactStatusChipText, tint: badgeTint, width: 110...250)
+        let badgeTargetW = statusBadge.update(text: nextState.compactStatusChipText, tint: badgeTint, width: 110...250)
+
+        let showRouteGuide = nextState.shouldOfferAIRouteGuide
+        routeGuideButton.isHidden = !showRouteGuide
+        routeGuideButton.isEnabled = overlay == nil && showRouteGuide
+        if showRouteGuide {
+            let guideTitle = L("路线怎么选？", ja: "ルート比較", en: "Compare Routes")
+            let guideFont = routeGuideButton.font ?? NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            let textW = ceil((guideTitle as NSString).size(withAttributes: [.font: guideFont]).width)
+            let iconW = routeGuideButton.image?.size.width ?? 14
+            let guideW = min(136, max(84, textW + iconW + 28))
+            let guideX = min(424 - guideW, 28 + badgeTargetW + 8)
+            routeGuideButton.frame = NSRect(x: guideX.rounded(), y: 80, width: guideW.rounded(), height: 20)
+        }
 
         let hasPending = !nextState.pendingScenarios.isEmpty
         batchAIButton.isEnabled = overlay == nil && hasPending
@@ -855,6 +900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         moreButton.isEnabled = true
         recoveryButton.isEnabled = !checking && state != nil
         batchAIButton.isEnabled = !checking && state?.pendingScenarios.isEmpty == false
+        routeGuideButton.isEnabled = !checking && state?.shouldOfferAIRouteGuide == true
         window.makeFirstResponder(nil)
     }
 
@@ -870,6 +916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for tile in tiles.values { tile.isEnabled = false }
         recoveryButton.isEnabled = false
         batchAIButton.isEnabled = false
+        routeGuideButton.isEnabled = false
         macGPSButton.isEnabled = false
         cleanlinessButton.isEnabled = false
         feedbackButton.isEnabled = false
@@ -936,6 +983,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - Tile Flows
 
+    func showAIRouteGuideModal(originScenario: ScenarioID? = nil) {
+        guard !checking, !busyOperation else { NSSound.beep(); return }
+        defaults.set(true, forKey: seenAIRouteGuideKey)
+        let modalW: CGFloat = 544
+        let modalH: CGFloat = 326
+        let body = presentPopover(width: modalW, height: modalH)
+
+        body.addText(
+            L("两条路线怎么选？", ja: "2つのAIルートの選び方", en: "Choose Your AI Route"),
+            22, 16, 460, 24,
+            size: 17, weight: .bold, alignment: .left
+        )
+        body.addText(
+            L(
+                "国行 macOS 27.3+ 两种方案同一时刻二选一；装完随时可在「安全回退（⌘0）」一键卸载互换，不会锁死。",
+                ja: "中国版 macOS 27.3+ では同時にどちらか一方のみ有効。「安全な復元（⌘0）」でいつでも解除・切替できます。",
+                en: "On China macOS 27.3+, pick one route at a time. You can uninstall and switch anytime via Restore (⌘0)."
+            ),
+            22, 41, 500, 30,
+            size: 11.5, secondary: true, alignment: .left
+        )
+
+        let cardY: CGFloat = 78
+        let cardW: CGFloat = 244
+        let cardH: CGFloat = 230
+        let leftCard = FeedbackCardView(cornerRadius: 14, tone: .accent)
+        let rightCard = FeedbackCardView(cornerRadius: 14, tone: .neutral)
+        body.place(leftCard, 22, cardY, cardW, cardH)
+        body.place(rightCard, 278, cardY, cardW, cardH)
+
+        func addRouteCard(
+            _ card: FeedbackCardView,
+            badgeText: String,
+            badgeTint: NSColor,
+            title: String,
+            bullets: [(text: String, caution: Bool)],
+            buttonTitle: String,
+            buttonSymbol: String,
+            primary: Bool,
+            action: @escaping () -> Void
+        ) {
+            let pill = GlassBadgePill(text: badgeText, tint: badgeTint, fontSize: 10)
+            let pillW = min(cardW - 28, max(96, ceil(pill.fittingSize.width) + 12))
+            card.place(pill, 14, 14, pillW, 20)
+            card.addText(title, 14, 42, cardW - 28, 22, size: 14, weight: .semibold, alignment: .left)
+
+            var by: CGFloat = 70
+            for item in bullets {
+                let lbl = NSTextField(wrappingLabelWithString: item.text)
+                lbl.font = .systemFont(ofSize: 11.5, weight: .regular)
+                lbl.textColor = item.caution ? .secondaryLabelColor : .labelColor
+                lbl.isSelectable = false
+                card.place(lbl, 14, by, cardW - 28, 32)
+                by += 36
+            }
+
+            let btn = LaunchActionButton(buttonTitle, symbol: buttonSymbol, primary: primary) { _ in action() }
+            btn.font = .systemFont(ofSize: 12.5, weight: primary ? .semibold : .medium)
+            card.place(btn, 14, cardH - 46, cardW - 28, 32)
+        }
+
+        addRouteCard(
+            leftCard,
+            badgeText: L("推荐 · 免关 SIP", ja: "推奨 · SIP 不要", en: "Recommended · No SIP"),
+            badgeTint: .systemGreen,
+            title: L("千问换任意模型", ja: "Qwen 橋で任意モデル", en: "Any AI via Qwen Bridge"),
+            bullets: [
+                (L("✓ 不进恢复模式，Mac 照常开 iOS App", ja: "✓ リカバリ不要・iOS アプリも動作", en: "✓ No Recovery Mode; iOS apps stay working"), false),
+                (L("✓ 国行自带 Apple 智能 + Siri 换任意模型", ja: "✓ Apple Intelligence + 任意の LLM へ接続", en: "✓ Built-in CN AI + Claude / GPT / DeepSeek"), false),
+                (L("△ 不含海外原生 ChatGPT / News / 国际地图", ja: "△ 海外純正 ChatGPT / News / 地図は対象外", en: "△ Excludes native ChatGPT, News & Global Maps"), true),
+            ],
+            buttonTitle: L("选免 SIP 路线", ja: "SIP 不要ルートを選ぶ", en: "Use No-SIP Route"),
+            buttonSymbol: "bolt.shield.fill",
+            primary: true
+        ) { [weak self] in
+            self?.showQwenBridgeModal()
+        }
+
+        let overseasTarget = originScenario ?? .appleIntelligence
+        addRouteCard(
+            rightCard,
+            badgeText: L("进阶 · 需恢复模式", ja: "上級 · リカバリ必要", en: "Advanced · Recovery"),
+            badgeTint: .systemOrange,
+            title: L("全套海外解锁", ja: "海外フル解除", en: "Full Overseas Unlock"),
+            bullets: [
+                (L("✓ 解锁海外 Apple 智能 + 原生 ChatGPT", ja: "✓ 海外 Apple Intelligence + 純正 ChatGPT", en: "✓ Global Apple Intelligence + native ChatGPT"), false),
+                (L("✓ 同步畅用 Apple News、国际版 3D 地图", ja: "✓ Apple News・海外 3D マップも利用可", en: "✓ Includes Apple News & Global 3D Maps"), false),
+                (L("△ 需恢复模式放行 kext（暂不可开 iOS App）", ja: "△ kext 許可が必要（iOS アプリ一時停止）", en: "△ Needs kext unlock (pauses iOS apps on Mac)"), true),
+            ],
+            buttonTitle: L("选全套海外路线", ja: "海外フル解除を選ぶ", en: "Use Overseas Route"),
+            buttonSymbol: "globe",
+            primary: false
+        ) { [weak self] in
+            self?.openTile(overseasTarget, bypassRouteGuide: true)
+        }
+    }
+
     private func openTile(_ tileID: LaunchpadTileID) {
         if let scenario = tileID.scenario {
             openTile(scenario)
@@ -944,8 +1088,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openQwenBridgeTile()
     }
 
-    private func openQwenBridgeTile() {
+    private func openQwenBridgeTile(bypassRouteGuide: Bool = false) {
         guard !checking, !busyOperation, let state else { NSSound.beep(); return }
+        if !bypassRouteGuide && state.shouldOfferAIRouteGuide && !defaults.bool(forKey: seenAIRouteGuideKey) {
+            showAIRouteGuideModal(originScenario: nil)
+            return
+        }
         switch state.status(forTile: .qwenBridge) {
         case .bridgeRunning, .bridgeNeedsUpgrade, .bridgeNeedsQwen, .bridgeStopped, .bridgeReady:
             showQwenBridgeModal()
@@ -978,8 +1126,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func openTile(_ scenario: ScenarioID) {
+    private func openTile(_ scenario: ScenarioID, bypassRouteGuide: Bool = false) {
         guard !checking, !busyOperation, let state else { NSSound.beep(); return }
+        if !bypassRouteGuide
+            && (scenario == .appleIntelligence || scenario == .chatgptExtension)
+            && state.shouldOfferAIRouteGuide
+            && !defaults.bool(forKey: seenAIRouteGuideKey) {
+            showAIRouteGuideModal(originScenario: scenario)
+            return
+        }
         switch state.status(for: scenario) {
         case .checking:
             return
