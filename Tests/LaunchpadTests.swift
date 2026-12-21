@@ -9,6 +9,7 @@ import QuartzCore
         NSApp.setActivationPolicy(.accessory)
         let suite = "MacOverseas.OfficialTest." + UUID().uuidString
         let prefs = UserDefaults(suiteName: suite)!
+        AppLanguageManager.apply(preference: .zhHans, defaults: prefs)
         let board = NSPasteboard.withUniqueName()
         let keyStoreTmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("MacOverseasKeyStoreTest-\(UUID().uuidString).json")

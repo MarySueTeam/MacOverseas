@@ -15,6 +15,7 @@ All notable changes to **Mac解锁助手（MacOverseas）** are documented in th
 
 ### 修改内容
 - `.github/workflows/ci.yml`（新增）：`macos-15` 沙盒 CI（JS 语法、`rules.json` 零漂移、Python 语法、`build.sh` 全量单测与 Universal 2 验签、`audit_repo.py --ci`）。
+- `Tests/main.swift`、`Tests/LaunchpadTests.swift`：固定单测初始基线语言为 `.zhHans`（不依赖宿主机 `Locale.preferredLanguages`，保留原有三语/系统语言解析子测试），解决海外英文/日语 Mac 及 GitHub Actions `macos-15` 跑 `build.sh` 因系统语言为 `en-US` 触发断言失败的隐患。
 - `Tools/loop/fetch_github_delta.py`、`Tools/loop/fetch_x_delta.py`、`Tools/loop/notify_feishu.py`：修复 6 项增量采集与状态盲区并对齐分级半自动通知文案。
 - `Tools/loop/x_reply_guard.py`、`Tools/loop/audit_repo.py`、`Tools/loop/install_git_guard.sh`（新增）：统一 X 回复护栏与持久化队列、确定性仓库/运维审计器及本地防误推 `main` 钩子安装脚本。
 - `AGENTS.md`、`Tools/loop/README.md`、`CHANGELOG.md`：更新安全红线、外部 PR 沙盒验证、事件驱动架构与命令手册。
