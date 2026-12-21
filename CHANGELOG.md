@@ -6,7 +6,7 @@ All notable changes to **Mac解锁助手（MacOverseas）** are documented in th
 
 ### 更新内容
 - **升级 MacOverseas 三条维护 Loop 至 v2（外部 PR 沙盒 CI 隔离 + 真 0-Token 事件驱动 + 采集/队列补漏 + 确定性自动运维）**：
-  - **P0 安全加固（防外部 PR 宿主机 RCE + 防误推 `main` + 防 Prompt Injection）**：新增 GitHub Actions `macos-15` 沙盒 CI（`.github/workflows/ci.yml`，只读 `contents: read` 权限），外部社区 Fork PR 统一交由 CI 执行 `build.sh` 与 `audit_repo.py --ci`，严禁 Loop 在宿主机直接执行未审外部代码；将 `Tests/**`、`Tools/**`、`.github/**` 纳入 `HIGH-RISK`；新增 `Tools/loop/install_git_guard.sh` 本地 `pre-push` 钩子配合 GitHub `main` 分支保护双重兜底（`L-008`）；在采集输出与 Loop 1/2/3 规范中明确外部不可信输入防注入隔离。
+  - **P0 安全加固（防外部 PR 宿主机 RCE + 防误推 `main` + 防 Prompt Injection）**：新增 GitHub Actions `macos-26` 沙盒 CI（`.github/workflows/ci.yml`，只读 `contents: read` 权限），外部社区 Fork PR 统一交由 CI 执行 `build.sh` 与 `audit_repo.py --ci`，严禁 Loop 在宿主机直接执行未审外部代码；将 `Tests/**`、`Tools/**`、`.github/**` 纳入 `HIGH-RISK`；新增 `Tools/loop/install_git_guard.sh` 本地 `pre-push` 钩子配合 GitHub `main` 分支保护双重兜底（`L-008`）；在采集输出与 Loop 1/2/3 规范中明确外部不可信输入防注入隔离。
   - **P1 真 0-Token 事件驱动与采集脚本 6 项修复**：
     - `Tools/loop/fetch_github_delta.py`：全量分页拉取 Issue 评论（消除 >30 条截断）与 PR 变更文件（消除 >50 文件漏标 `HIGH-RISK`）；新增 PR Reviews（`CHANGES_REQUESTED`/`APPROVED`）与 GitHub Actions `check-runs` 跟踪；内置维护者自评回弹抑制与 `ack --refresh` 刷新提交游标。
     - `Tools/loop/fetch_x_delta.py`：主帖回复抓取上限提升至 80 条、单次合并搜索补齐 `to:yushubot OR "@yushubot"` 追问、过滤 `@yushubot` 自推与已回复 ID、感应持久化待发队列 `x-reply-queue.json` 并输出 `has_actionable_updates` 供本机 `launchd` 0-Token 门控判断。

@@ -17,11 +17,17 @@ concurrency:
 jobs:
   build-and-test:
     name: build-and-test
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Print macOS & Xcode SDK versions
+        run: |
+          sw_vers
+          xcrun --sdk macosx --show-sdk-version
+          swiftc --version
 
       - name: Verify JS syntax and rules.json SSOT zero-drift
         run: |

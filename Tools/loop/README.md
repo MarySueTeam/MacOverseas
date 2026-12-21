@@ -15,7 +15,7 @@
 所有密钥、游标、队列、草稿与本机桥接脚本均存放在私有目录 `~/.yushu/macoverseas-loop/`（权限 `0600`），绝不进入公开仓库：
 
 - **公开仓库（Git 版本控制）**：
-  - `.github/workflows/ci.yml` — GitHub Actions `macos-15` 沙盒 CI（只读权限，验证外部 PR 的 `sync-rules`、`build.sh` 全量单测与 `audit_repo.py --ci`）
+  - `.github/workflows/ci.yml` — GitHub Actions `macos-26` 沙盒 CI（只读权限，验证外部 PR 的 `sync-rules`、`build.sh` 全量单测与 `audit_repo.py --ci`）
   - `AGENTS.md` — 产品品味、安全提权与外部 PR 防 RCE 红线、分级放权禁令与升规门禁
   - `.agent/LESSONS.md` — 技术错题本（3 个不同日期复发触发升规）
   - `Tools/loop/fetch_github_delta.py` — Loop 1 增量拉取脚本（全量分页评论/文件、PR Reviews、CI Check-Runs、自评防回弹、`ack --refresh`）
