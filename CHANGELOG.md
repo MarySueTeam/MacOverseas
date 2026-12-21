@@ -5,6 +5,29 @@ All notable changes to **Mac解锁助手（MacOverseas）** are documented in th
 ## [Unreleased]
 
 ### 更新内容
+- **升级 MacOverseas 三条维护 Loop 至 v2（外部 PR 沙盒 CI 隔离 + 真 0-Token 事件驱动 + 采集/队列补漏 + 确定性自动运维）**：
+  - **P0 安全加固（防外部 PR 宿主机 RCE + 防误推 `main` + 防 Prompt Injection）**：新增 GitHub Actions `macos-15` 沙盒 CI（`.github/workflows/ci.yml`，只读 `contents: read` 权限），外部社区 Fork PR 统一交由 CI 执行 `build.sh` 与 `audit_repo.py --ci`，严禁 Loop 在宿主机直接执行未审外部代码；将 `Tests/**`、`Tools/**`、`.github/**` 纳入 `HIGH-RISK`；新增 `Tools/loop/install_git_guard.sh` 本地 `pre-push` 钩子配合 GitHub `main` 分支保护双重兜底（`L-008`）；在采集输出与 Loop 1/2/3 规范中明确外部不可信输入防注入隔离。
+  - **P1 真 0-Token 事件驱动与采集脚本 6 项修复**：
+    - `Tools/loop/fetch_github_delta.py`：全量分页拉取 Issue 评论（消除 >30 条截断）与 PR 变更文件（消除 >50 文件漏标 `HIGH-RISK`）；新增 PR Reviews（`CHANGES_REQUESTED`/`APPROVED`）与 GitHub Actions `check-runs` 跟踪；内置维护者自评回弹抑制与 `ack --refresh` 刷新提交游标。
+    - `Tools/loop/fetch_x_delta.py`：主帖回复抓取上限提升至 80 条、单次合并搜索补齐 `to:yushubot OR "@yushubot"` 追问、过滤 `@yushubot` 自推与已回复 ID、感应持久化待发队列 `x-reply-queue.json` 并输出 `has_actionable_updates` 供本机 `launchd` 0-Token 门控判断。
+    - 新增 `Tools/loop/x_reply_guard.py`：统一 `@yushubot` 发送前校验（精确 `t.co` 23 字符规则与 280 加权字符、防重/日限/冷却、拦截本机路径与凭据泄漏）、发送后原子归档与超限/验证码阻断入队（`queue-add` / `queue-list` / `queue-mark`）。
+  - **P2 确定性审计、文案对齐与自动化卫生大扫除**：新增 `Tools/loop/audit_repo.py`（CI 与 Loop 3 共用），机器核验 `rules.json` 零漂移、三语发版与 `@3x` 下载按钮图一致性（防 `L-003`）、安全红线、旧品牌名与 `TODO`、`LESSONS.md` 三振计数，并支持 Loop 3 自动清理远端 `[gone]` 历史 `loop/*` worktree/分支与聚类高频 FAQ；同步更新 `Tools/loop/notify_feishu.py` 通知页脚与 `AGENTS.md` / `Tools/loop/README.md`。
+
+### 修改内容
+- `.github/workflows/ci.yml`（新增）：`macos-15` 沙盒 CI（JS 语法、`rules.json` 零漂移、Python 语法、`build.sh` 全量单测与 Universal 2 验签、`audit_repo.py --ci`）。
+- `Tools/loop/fetch_github_delta.py`、`Tools/loop/fetch_x_delta.py`、`Tools/loop/notify_feishu.py`：修复 6 项增量采集与状态盲区并对齐分级半自动通知文案。
+- `Tools/loop/x_reply_guard.py`、`Tools/loop/audit_repo.py`、`Tools/loop/install_git_guard.sh`（新增）：统一 X 回复护栏与持久化队列、确定性仓库/运维审计器及本地防误推 `main` 钩子安装脚本。
+- `AGENTS.md`、`Tools/loop/README.md`、`CHANGELOG.md`：更新安全红线、外部 PR 沙盒验证、事件驱动架构与命令手册。
+
+### 原因与踩坑
+- 实查 260+ 轮运行记录发现：外部 PR 直接在宿主机满权限跑 `build.sh` 会执行未经审核的 `Tests/*.swift` 与 `Tools/sync-rules.py`；定时空转每天浪费约 60 次旗舰模型冷启动；`fetch_github_delta.py` 在自评后二次唤醒且存在 30 评论/50 文件/无 PR Review 盲区；Loop 2 超出每轮 2 条上限的草稿在 `ack` 后会被 `seen_tweet_ids` 吃掉导致不再补发；本机历史 `loop/*` worktree 未清理且公众号留言巡检未打通。本轮一次性完成根治并配套本机 Webhook / `launchd` 0-Token 触发器。
+
+### 验证方式
+- 运行 `bash build.sh /tmp/MacOverseas-loop-v2-verify.app`（全量规则同步、核心/Swift↔JS、QwenBridge 环回 TLS、Launchpad 三语 UI 单测与 Universal 2 验签）、`python3 Tools/loop/audit_repo.py --ci --local-ops`、`x_reply_guard.py` 隔离沙盒单测、`pre-push` 钩子拦截实测及 GitHub Actions CI 实跑全通过。
+
+---
+
+### 更新内容（前序记录）
 - **升级维护 Loop 1 / Loop 2 放权边界为「分级半自动 · 疑问直回」**：依据维护者授权，允许 Loop 1 对明确的 GitHub Issue 使用疑问/排障求助直接 `gh issue comment` 回复，允许 Loop 2 通过官方机器人 `@yushubot` 浏览器会话对明确 X 疑问即时回复，并内置防重查核、单轮最多 2 条/间隔 ≥30 秒节流及遇 `/account/access` / Cloudflare 验证立即停手转草稿护栏；代码修复（Draft PR）、PR 合并/关闭、Issue 关闭与公开发版仍保持严格人工审批。
 
 ### 修改内容

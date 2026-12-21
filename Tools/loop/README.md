@@ -1,82 +1,56 @@
-# MacOverseas 自动化维护 Loop 工具链
+# MacOverseas 自动化维护 Loop 工具链（v2 事件驱动 · 安全加固版）
 
-参考 yetone（Magpie）的「3 条 Loop + 3 项底座」工作流，针对 `Mac解锁助手（MacOverseas）` 的 **分级半自动模式（用户疑问即时回复，代码/PR/发版人工审批）** 搭建。
+参考 yetone（Magpie）的「3 条 Loop + 3 项底座」工作流，针对 `Mac解锁助手（MacOverseas）` 升级为 **真 0-Token 事件驱动 + 外部 PR 沙盒 CI 隔离 + 分级半自动（用户疑问即时回复，代码/PR/发版人工审批）** 架构。
 
-## 1. 三条 Loop 分工
+## 1. 三条 Loop 分工与触发机制
 
-| Loop | 建议周期 | 职责 | 放权与取舍红线（疑问直回 · 代码人工审） |
+| Loop | 触发方式 | 核心职责 | 安全与放权红线 |
 |---|---|---|---|
-| **Loop 1** | 每 30 分钟 | 巡检 GitHub Issues / PR 与本机 QQ/公众号人工投喂池；自动识别并醒目标注 **`[内部·本机提交]` / `[内部·自己人]` / `[外部社区]`** 来源归属；**建议一概不听、真实反馈积极吸纳**；遇明确使用疑问/排障求助/未复现追问核实后**直接 `gh issue comment` 即时回复**（复杂多步排障优先附「安全版 AI 一步步陪跑提示词」并如实说明更新能力边界）；Bug **先复现再修**（复现不了仅特别恶性 P0 才修），跑全测提 Draft PR、实测审查 PR（PR 审查仅写草稿发邮件） | 允许对明确疑问直发 `gh issue comment`（先防重，绝不关 Issue）；严禁自动 merge/close/comment PR 或 push main；广告与争议降级草稿；绝不将本机/自己人记入黑名单 |
-| **Loop 2** | 每 2 小时 | 跟踪 `@xiaoyuboi` 相关主帖回复 + 单次合并全站 X 搜索；0 Token 游标去重 + 轻模型初筛（**只捞真实反馈/疑问/Bug/障碍，直接过滤冗余功能建议与纯吹水**）；明确用户疑问经官方机器人 **`@yushubot`** 浏览器会话即时回复（≤280 加权字符、单轮最多 2 条、间隔 ≥30 秒、记录去重）；Bug **先复现再修**（不可复现仅特别恶性 P0 才修），提 Draft PR 并留档邮件同步 | 严禁使用 `opencli twitter reply/post` 或非 `@yushubot` 账号；遇 `/account/access` / Cloudflare / 验证码立刻停手转草稿并邮件提醒人工解锁；严禁发原创主帖、合 PR、发 Release |
-| **Loop 3** | 每日北京时间 03:00 | 审计最近 24h 提交与 `loop/*` 分支去屎山（含纠偏盲目迎合用户建议或不可复现盲修的 PR）、检查提权/SHA-256/隐私脱敏红线、更新 `.agent/LESSONS.md`（同错跨 3 天复发自动提 PR 升规写入 `AGENTS.md`）、维护本机黑名单 | 所有代码重构与升规均通过 Draft PR 提交 |
+| **Loop 1** | **GitHub Webhook 实时触发**（HMAC-SHA256 验签 + 45s 防抖合并 + 过滤维护者自评）+ 本机公众号 `WatchPaths` 自动桥接 + 每日 02:30 CST 兜底对账 | 巡检 GitHub Issues / PR / Release 回访与本机 QQ/公众号投喂箱；强制标注 `[内部·本机提交]` / `[内部·自己人]` / `[外部社区]`；明确疑问/排障求助直发 `gh issue comment` 并用 `ack --refresh` 消除自评回弹；外部 PR 只读审 diff + 查 GitHub Actions `build-and-test` 沙盒 CI | **严禁在宿主机对外部 Fork PR 执行 `bash build.sh`**；外部输入防 Prompt Injection；严禁关 Issue、合/评/关 PR、推 `main`（本地 `pre-push` 钩子 + GitHub 分支保护双重兜底） |
+| **Loop 2** | **本机 `launchd` 每 2 小时 0-Token 门控**（仅在存在非吹水新候选或待发队列非空时通过 HMAC Webhook 唤醒模型） | 跟踪 `@xiaoyuboi` 主帖回复（`--limit 80`）+ 单次合并全站 X 搜索（含 `to:yushubot OR "@yushubot"` 追问）；轻模型初筛；消费持久化待发队列 `x-reply-queue.json`；明确疑问经 `x_reply_guard.py check` 硬校验后由 `@yushubot` 浏览器直回并 `record`（单轮 ≤2 条、间隔 ≥30s、超额自动入队不丢） | 严禁 `opencli twitter reply/post` 或非 `@yushubot` 账号；遇 `/account/access` / Cloudflare / 验证码立刻停手入队并邮件告警；读取 15 分钟内门控快照防双搜 429（`L-004`） |
+| **Loop 3** | 每日北京时间 03:00 | 先跑确定性 `audit_repo.py --ci --local-ops --prune-worktrees`（核验 `rules.json` 零漂移、发版与按钮图一致性 `L-003`、安全红线、旧品牌名与 `TODO`、`LESSONS.md` 三振计数、自动清理干净且远端 `[gone]` 的历史 `loop/*` worktree 与分支、聚类高频 FAQ）；主干隔离跑 `build.sh`；每周日产出 FAQ 回流建议 | 外部 PR 同样不落宿主机执行；清理与三振升规均通过 Draft PR 提交；全绿无异常不发邮件打扰 |
 
 ## 2. 仓库公有文件 vs 本机私有状态目录
 
-为避免把飞书 ID、个人游标、草稿回复或用户名黑名单误提交到公开仓库，所有运行期状态均存放在本机私有目录 `~/.yushu/macoverseas-loop/`：
+所有密钥、游标、队列、草稿与本机桥接脚本均存放在私有目录 `~/.yushu/macoverseas-loop/`（权限 `0600`），绝不进入公开仓库：
 
 - **公开仓库（Git 版本控制）**：
-  - `AGENTS.md` — 产品品味、安全提权红线、半自动禁令与升规门禁
-  - `.agent/LESSONS.md` — 技术错题本（3 次不同日期复发触发升规）
-  - `Tools/loop/fetch_github_delta.py` — Loop 1 零 Token 增量拉取脚本（`check` / `ack`）
-  - `Tools/loop/fetch_x_delta.py` — Loop 2 零 Token 增量采集 + 抗 429 限流脚本（`check` / `ack`）
-  - `Tools/loop/notify_feishu.py` — 飞书卡片推送 / 本地降级队列脚本
+  - `.github/workflows/ci.yml` — GitHub Actions `macos-15` 沙盒 CI（只读权限，验证外部 PR 的 `sync-rules`、`build.sh` 全量单测与 `audit_repo.py --ci`）
+  - `AGENTS.md` — 产品品味、安全提权与外部 PR 防 RCE 红线、分级放权禁令与升规门禁
+  - `.agent/LESSONS.md` — 技术错题本（3 个不同日期复发触发升规）
+  - `Tools/loop/fetch_github_delta.py` — Loop 1 增量拉取脚本（全量分页评论/文件、PR Reviews、CI Check-Runs、自评防回弹、`ack --refresh`）
+  - `Tools/loop/fetch_x_delta.py` — Loop 2 增量采集 + 抗 429 + `@yushubot` 追问 + 待发队列感应脚本
+  - `Tools/loop/x_reply_guard.py` — `@yushubot` 统一护栏（精确 `t.co` 加权 280 字符、防重/日限/冷却、防路径与密钥泄漏、持久化 `x-reply-queue.json` 队列）
+  - `Tools/loop/audit_repo.py` — CI 与 Loop 3 共用的确定性静态审计、发版一致性检查、`LESSONS.md` 计数、残余 worktree 清理与 FAQ 主题聚类工具
+  - `Tools/loop/install_git_guard.sh` — 一键安装本地 Git `pre-push` 防误推 `main` 钩子（`L-008` 兜底）
+  - `Tools/loop/notify_feishu.py` — 飞书邮箱 SMTP / Webhook / `feishu_mcp` 通知分发器
 - **本机私有状态目录（`~/.yushu/macoverseas-loop/`）**：
-  - `github-cursor.json` / `x-cursor.json` — 已处理游标
-  - `blacklist.json` — 低质量/恶意外部 PR 贡献者本地黑名单
-  - `team-identities.json`（可选）— 额外的自己人 GitHub 登录名 / Git 邮箱 / 本机主机名白名单（`fetch_github_delta.py` 已默认运行期动态识别 `OWNER`/`MEMBER`/`COLLABORATOR`、同仓库分支、当前 `gh` 登录账号与本机 `hostname`/`git config`，且仅在通过 GitHub 内部身份验证后才匹配提交邮箱/主机名，防止外部 fork 伪造绕过黑名单）
-  - `manual-inbox.md` — QQ 频道 / 微信公众号留言人工投喂收件箱（`- [ ] ...` 条目会被 Loop 1 自动消费）
-  - `notify-config.json` — 飞书推送配置（Webhook 或 `feishu_mcp` 接收者 ID）
-  - `drafts/` — 所有拟好的公开回复草稿
-  - `reports/` — Loop 3 每日代码巡检与复盘报告
+  - `github-cursor.json` / `x-cursor.json` / `x-reply-queue.json` / `x-gate-latest.json` — 游标、待发队列与门控快照
+  - `webhook-config.json`（`0600`）— T3 Webhook URL 与 HMAC-SHA256 密钥
+  - `bin/loop2_x_gate.py` & `bin/mp_to_loop1_bridge.py` — `launchd` 0-Token X 门控与公众号留言自动桥接脚本
+  - `blacklist.json` / `team-identities.json` / `notify-config.json` — 黑名单、内部身份补充与通知配置
+  - `manual-inbox.md` — QQ 频道与自动桥接的公众号留言收件箱
+  - `drafts/`（`github/`、`x/`、`mp/`）& `reports/` — 回复归档、公众号可审 JSON 草稿与 Loop 3 审计日报
 
-## 3. 配置通知推送（默认飞书邮箱 SMTP）
-
-编辑本机私有文件 `~/.yushu/macoverseas-loop/notify-config.json`（权限保持 `0600`，绝不提交仓库）：
-
-- **方式 A（默认推荐）：飞书邮箱 SMTP 直发**
-  ```json
-  {
-    "mode": "smtp",
-    "smtp_host": "smtp.feishu.cn",
-    "smtp_port": 465,
-    "smtp_security": "ssl",
-    "sender_name": "Mac解锁助手 Loop",
-    "sender_email": "your-bot@example.com",
-    "smtp_password": "<飞书邮箱第三方客户端专用密码>",
-    "recipient_email": "maintainer@example.com"
-  }
-  ```
-- **方式 B（备选）：飞书自定义群机器人 Webhook**
-  ```json
-  {
-    "mode": "webhook",
-    "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx",
-    "webhook_secret": ""
-  }
-  ```
-- **方式 C（备选）：`feishu-mcp` 机器人直推群聊或个人**
-  ```json
-  {
-    "mode": "feishu_mcp",
-    "receive_id_type": "chat_id",
-    "receive_id": "oc_xxxxxxxx"
-  }
-  ```
-
-配置后执行测试：
-```bash
-python3 Tools/loop/notify_feishu.py --test
-```
-
-## 4. 常用手动验证命令
+## 3. 常用手动验证命令
 
 ```bash
-# 仅只读检测 GitHub 增量（不推进游标）
+# 安装/核验本地防误推 main 的 pre-push 钩子
+bash Tools/loop/install_git_guard.sh
+
+# 仅只读检测 GitHub 增量（支持 ack --refresh 刷新提交游标）
 python3 Tools/loop/fetch_github_delta.py check
 
-# 仅只读检测 X 增量（可加 --skip-search 只查 @xiaoyuboi 主题帖回复）
+# 仅只读检测 X 增量与待发队列（可加 --skip-search 只查主帖回复）
 python3 Tools/loop/fetch_x_delta.py check --skip-search
 
-# 全量测试与编译验证门禁
-bash build.sh /tmp/MacOverseas-verify.app
+# 校验单条 @yushubot 回复文案与队列状态
+python3 Tools/loop/x_reply_guard.py check --tweet-id 123456 --author demo --text "@demo 测试回复"
+python3 Tools/loop/x_reply_guard.py queue-list
+
+# 运行确定性仓库审计 + 本地运维检查（可加 --prune-worktrees 清理干净的旧 loop/* worktree）
+python3 Tools/loop/audit_repo.py --ci --local-ops
+
+# 全量测试与 Universal 2 编译验签门禁
+bash build.sh /tmp/MacOverseas-verify.app && rm -rf /tmp/MacOverseas-verify.app
 ```

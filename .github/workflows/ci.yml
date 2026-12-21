@@ -1,0 +1,45 @@
+name: Build & Verify (macOS Universal 2)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: build-and-test
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify JS syntax and rules.json SSOT zero-drift
+        run: |
+          node --check docs/engine.js
+          node --check docs/app.js
+          node --check docs/rules.generated.js
+          python3 Tools/sync-rules.py
+          git diff --exit-code Sources/GeneratedRules.swift docs/rules.generated.js
+
+      - name: Verify Loop Python tooling syntax
+        run: |
+          python3 -m py_compile Tools/sync-rules.py Tools/loop/*.py
+
+      - name: Run full zero-sudo tests, Universal 2 build & Ad-hoc codesign verify
+        run: |
+          bash build.sh /tmp/MacOverseas-ci.app
+          rm -rf /tmp/MacOverseas-ci.app
+
+      - name: Run deterministic static & release-consistency audit
+        run: |
+          python3 Tools/loop/audit_repo.py --ci

@@ -178,8 +178,8 @@ def send_smtp_email(cfg: dict[str, Any], title: str, body: str, level: str, loop
         f"{'=' * 48}\n\n"
         f"{body.strip()}\n\n"
         f"--\n"
-        f"Mac解锁助手（MacOverseas）半自动维护 Loop · {utc_now_iso()}\n"
-        f"提醒：当前处于初期保守半自动模式，仅生成 Draft PR 与草稿，等待你确认后再合并/发版/公开回复。\n"
+        f"Mac解锁助手（MacOverseas）分级半自动维护 Loop · {utc_now_iso()}\n"
+        f"说明：用户疑问已按授权即时回复并归档；代码修改（Draft PR）、PR 合并与公开发版仍等待你审批。\n"
     )
 
     body_html = markdown_to_html(body)
@@ -195,7 +195,7 @@ def send_smtp_email(cfg: dict[str, Any], title: str, body: str, level: str, loop
       {body_html}
     </div>
     <div style="padding:12px 22px;background:#F9FAFB;border-top:1px solid #E5E7EB;font-size:12px;color:#6B7280;">
-      Mac解锁助手（MacOverseas）半自动维护 Loop · {utc_now_iso()} · 仅草稿/Draft PR，等你确认后发布
+      Mac解锁助手（MacOverseas）分级半自动维护 Loop · {utc_now_iso()} · 疑问直回，代码/PR/发版等你确认
     </div>
   </div>
 </body>
@@ -245,7 +245,7 @@ def build_card(title: str, body: str, level: str, loop_name: str) -> dict[str, A
                 "elements": [
                     {
                         "tag": "plain_text",
-                        "content": f"MacOverseas 半自动维护 Loop · {utc_now_iso()} · 仅草稿/Draft PR，等你确认后发布",
+                        "content": f"MacOverseas 分级半自动维护 Loop · {utc_now_iso()} · 疑问直回，代码/PR/发版等你确认",
                     }
                 ],
             },
@@ -321,7 +321,7 @@ def main() -> int:
             "- **Loop 1（每 30 分钟）**：巡检 GitHub Issues / PR 与本地人工投喂箱\n"
             "- **Loop 2（每 2 小时）**：两级轻筛 X（Twitter）反馈与主帖回复\n"
             "- **Loop 3（每日北京时间 03:00）**：代码去屎山、安全红线审计与三振升规\n\n"
-            "> 当前为初期保守半自动模式：所有改动仅提 Draft PR、回复仅落草稿，不会自动合入或对外发布。"
+            "> 当前为分级半自动模式：明确用户疑问可按红线即时回复；代码改动仅提 Draft PR、绝不自动合入或公开发版。"
         )
         level = "info"
     else:
