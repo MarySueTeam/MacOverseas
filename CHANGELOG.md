@@ -2,6 +2,30 @@
 
 All notable changes to **Mac解锁助手（MacOverseas）** are documented in this file.
 
+## [1.3.3] - 2026-12-21
+
+### 更新内容
+- **全链路 4 道防呆刹车，彻底防止 macOS 27.3+ 国行千问桥接用户误点「Apple 智能」一路进恢复模式关 SIP**：
+  - **首页 1 号位动态状态清晰分流**：27.3+ 国行尚未选路时，「Apple 智能」瓷砖状态显示 **`海外差 N 步`**（`ja`: `海外 残N件` / `en`: `Global · N left`），与 3 号位蓝色 **`免 SIP 可用`** 一眼拉出反差；一旦免关 SIP 千问桥接健康运行，1 号位自动切换为灰色 **`✓ 桥接无需`**（与 3 号位 `✓ 外区无需` 镜像对仗）并移出「交给 AI 全搞定」海外待办，点击仅提示当前走桥接无需解锁并保留「打开 Siri」与「仍要切海外版」退路。
+  - **对比卡防误关 + 3 格弹窗明示代价**：修复「两条路线怎么选？」对比卡一打开即写入已读的漏口，改为仅在用户真正点选左/右路线按钮后记录；27.3+ 国行未选路用户点进 1/2 号位 3 格弹窗时，副标题明确提示「仅用免 SIP 桥接换 Siri 模型无需点此项，选左侧即可」，右侧按钮直白标示 **`进恢复模式解锁`**（不再显示易误导的「软件内直接搞定」）。
+  - **恢复模式 3 步弹窗关机前急刹车 + AI 交接提示词兜底**：在 `csrutil enable --without kext` 恢复模式 3 步引导页为 27.3+ 国行用户增加全宽直通按钮 **`只想给 Siri 换模型？无需关 SIP，点此改用免 SIP 桥接`** 一键拉回桥接页；同步在全量/精简「交给 AI 全搞定」提示词叮嘱本机 AI 助手先确认路线，切勿盲目带用户进恢复模式。
+- **解锁完成后新增一键打开对应软件功能（Closes #28）**：
+  - 所有已变绿（`已可用`）的场景弹窗主按钮由纯关闭的「好的」升级为直达对应应用/设置的原生启动入口——**`打开 Apple News`**（直接调用 `/System/Applications/News.app` 绕过聚焦搜索不到 Apple News 的限制）、**`打开苹果地图`**、**`打开天气`**、**`打开 Apple TV`**、**`打开 Siri`**、**`打开 ChatGPT`**（已装桌面版且非桥接模式时）及 **`打开 iCloud 设置`**，并在 Apple News 提示句中补充聚焦搜不到可直接一键启动的说明。
+- **正式发布 `v1.3.3`（build 11）**：升级 `Info.plist` 与 `Sources/NetworkProber.swift` 至 `1.3.3`（build `11`），运行 `swift Tools/make-download-btn.swift` 同步刷新中/日/英三语 `v1.3.3` 液态玻璃下载主按钮（`assets/btn-download{,-ja,-en}.png`）与三语 `README` 下载直链和 SHA-256 校验命令。
+
+### 修改内容
+- `Sources/LaunchpadLogic.swift`、`Sources/LaunchpadViews.swift`、`Sources/CompanionCore.swift`、`Sources/main.swift`：新增 `LaunchTileStatus.overseasRemaining` / `.bridgeCovered`、`ScenarioLaunchTarget` 与 `availableLaunchTarget`、对比卡仅选路写已读、3 格弹窗 `进恢复模式解锁` 与恢复模式弹窗 `免 SIP 桥接` 急刹车、AI 交接提示词 27.3+ 路线前置确认，以及已可用弹窗一键打开系统应用/设置。
+- `Tests/LaunchpadTests.swift`（`HIGH-RISK`）：补齐 27.3+ 国行全链路防误入 SIP（未选路态、误关对比卡防绕过、3 格弹窗、恢复模式急刹车跳桥接、桥接运行后 `桥接无需`、AI 交接提示词）及 Issue #28 全 7 场景一键启动与中/日/英三语零截断像素单测。
+- `Info.plist`、`Sources/NetworkProber.swift`、`assets/btn-download{,-ja,-en}.png`、`README.md`、`README.ja.md`、`README.en.md`、`CHANGELOG.md`：升版至 `1.3.3`（build `11`）、重渲三语下载按钮图并同步发版文档。
+
+### 原因与踩坑
+- 复盘 27.3+ 国行新手路径发现 3 处误入 SIP 的真实漏口（对比卡误关即永久放行、1 号位 3 格弹窗按钮名为「软件内直接搞定」、恢复模式引导页无折返桥接入口，且装完桥接后 1 号位仍亮橙色诱惑点进）；同时社区 Issue #28 反馈解锁 Apple News 后 Spotlight 经常搜不到软件，直接在「已可用」弹窗升级主按钮为直启 `/System/Applications/News.app` 等原生应用，零 UI 膨胀一步到位。
+
+### 验证方式
+- 运行 `swift Tools/make-download-btn.swift`、`node --check docs/engine.js docs/app.js docs/rules.generated.js`、`bash build.sh /tmp/MacOverseas-v1.3.3-verify.app`、`bash Tools/package.sh /tmp/MacOverseas-v1.3.3-release` 与 `python3 Tools/loop/audit_repo.py --ci` 全量通过。
+
+---
+
 ## [1.3.2] - 2026-12-21
 
 ### 更新内容
