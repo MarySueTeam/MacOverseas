@@ -369,15 +369,19 @@ struct EligibilitySnapshot: Equatable {
     }
 
     /// True when `eligibilityd` evaluates Apple's `ChinaPolicy` as active:
-    /// `BEMBIDION == 4`, `AI_LABELING == 4`, or `FOUNDATION_MODELS == 2` (`Not(ChinaPolicy)`) with a China input blocker.
+    /// When `BEMBIDION` or `AI_LABELING` is present (macOS 27.3+), defer strictly to those authoritative domains;
+    /// otherwise fall back to `FOUNDATION_MODELS == 2` matching Apple's exact `ChinaPolicy` (`DEVICE_REGION_CODE == 2 || (COUNTRY_BILLING == 2 && COUNTRY_LOCATION == 2)`).
     var isChinaPolicyActiveByEligibility: Bool {
-        if bembidion?.isEligible == true { return true }
-        if aiLabeling?.isEligible == true { return true }
-        if let fm = foundationModels, fm.answer == 2,
-           (fm.status["OS_ELIGIBILITY_INPUT_DEVICE_REGION_CODE"] == 2
-                || fm.status["OS_ELIGIBILITY_INPUT_COUNTRY_BILLING"] == 2
-                || fm.status["OS_ELIGIBILITY_INPUT_COUNTRY_LOCATION"] == 2) {
-            return true
+        if bembidion != nil || aiLabeling != nil {
+            return bembidion?.isEligible == true || aiLabeling?.isEligible == true
+        }
+        if let fm = foundationModels, fm.answer == 2 {
+            let devCN = fm.status["OS_ELIGIBILITY_INPUT_DEVICE_REGION_CODE"] == 2
+            let billingAndLocCN = fm.status["OS_ELIGIBILITY_INPUT_COUNTRY_BILLING"] == 2
+                && fm.status["OS_ELIGIBILITY_INPUT_COUNTRY_LOCATION"] == 2
+            if devCN || billingAndLocCN {
+                return true
+            }
         }
         return false
     }
@@ -920,10 +924,20 @@ enum ProxyCleanlinessEvaluator {
         if exitCC == "CN" || probes.pepGcc?.uppercased() == "CN" {
             return true
         }
-        guard probes.proxyMode == .directOrRouter else { return false }
+        let upperWiFi = countrydWiFi.map { $0.uppercased() }
+        // Direct bypass to user's own residential home ISP even while a system/split proxy is configured.
+        if probes.proxyMode != .directOrRouter {
+            if probes.cleanliness.isResidential == true && !exitCC.isEmpty && upperWiFi.contains(exitCC) {
+                return true
+            }
+            return false
+        }
         if probes.cleanliness.isResidential == true { return true }
-        if !exitCC.isEmpty && countrydWiFi.map({ $0.uppercased() }).contains(exitCC) { return true }
-        if probes.cleanliness.isResidential == nil && detectedProxyAppName == nil && !countrydWiFi.map({ $0.uppercased() }).contains("CN") {
+        if !exitCC.isEmpty && upperWiFi.contains(exitCC) { return true }
+        // For directOrRouter when IPPure fell back to ipinfo (isResidential == nil), redact unless physical Wi-Fi is CN
+        // and exit is overseas (which proves a CN transparent proxy router rather than overseas home broadband).
+        let isCNTransparentRouter = upperWiFi.contains("CN") && !exitCC.isEmpty && exitCC != "CN"
+        if probes.cleanliness.isResidential == nil && !isCNTransparentRouter {
             return true
         }
         return false
@@ -1386,8 +1400,16 @@ struct SystemEnvironmentSnapshot: Equatable {
             && (countrydCombined.contains("CN") || eligibility.countryLocationCodes.contains("CN"))
     }
 
+    /// True when the OS actually ships macOS 27.3+'s China Qwen extension track (never triggered by macOS 26.x FOUNDATION_MODELS alone).
+    var isOnQwenTrackOS: Bool {
+        supportsChinaAITrackOS
+            || eligibility.bembidion != nil
+            || eligibility.aiLabeling != nil
+            || eligibility.isGmsOptedInChinaRegion
+    }
+
     /// True when hardware (`CH/A`), account+location (`CN`+`CN`), or live `eligibilityd`/`gms` state locks Apple Intelligence
-    /// onto the Mainland China (Qwen) track instead of global (`RoW` / ChatGPT).
+    /// onto the Mainland China track instead of global (`RoW` / ChatGPT).
     var isChinaAITrackBlockingChatGPT: Bool {
         eligibility.isChinaAITrackActive
             || regionClass.isChinaMainland
@@ -1400,12 +1422,14 @@ struct SystemEnvironmentSnapshot: Equatable {
     var isEligibleForQwenBridgeUI: Bool {
         if qwenBridge.installed { return true }
         guard isAppleSilicon else { return false }
-        let onQwenOS = supportsChinaAITrackOS || eligibility.isChinaAITrackActive
-        return onQwenOS && isChinaAITrackBlockingChatGPT
+        return isOnQwenTrackOS && isChinaAITrackBlockingChatGPT
     }
 
     var aiRegionTrackReportCode: String {
         if isChinaAITrackBlockingChatGPT {
+            if !isOnQwenTrackOS {
+                return "CN"
+            }
             return eligibility.hasStaleChinaGmsCacheAfterEligibilityCleared ? "CN_STALE_GMS(Qwen)" : "CN(Qwen)"
         }
         if let gms = eligibility.gmsOptedInRegion, !gms.isEmpty {
@@ -1956,7 +1980,13 @@ enum CompanionParsers {
             }
             return .blocked(detail: "HTTP 403")
         }
-        return .ok(detail: L("连通", ja: "接続OK", en: "Reachable"))
+        if (200...402).contains(statusCode) || statusCode == 404 {
+            return .ok(detail: L("连通", ja: "接続OK", en: "Reachable"))
+        }
+        if [407, 429, 451].contains(statusCode) {
+            return .blocked(detail: "HTTP \(statusCode)")
+        }
+        return .failed(detail: "HTTP \(statusCode)")
     }
 
     static func classifyChatGPTTrace(statusCode: Int, body: String) -> ProbeOutcome {
@@ -2336,7 +2366,7 @@ enum LocalSystemInspector {
 
     static func readQwenBridgeStatus() -> QwenBridgePublicStatus {
         let fm = FileManager.default
-        let hostsText = (try? String(contentsOfFile: "/private/etc/hosts", encoding: .utf8)) ?? ""
+        let hostsText = (try? QwenBridgeHostsBlock.readHostsFileLossless(at: "/private/etc/hosts").content) ?? ""
         let hostsActive = QwenBridgeHostsBlock.containsBlock(in: hostsText)
         let installed = fm.fileExists(atPath: QwenBridgeConstants.helperInstallPath)
             || fm.fileExists(atPath: QwenBridgeConstants.daemonPlistPath)
@@ -2354,7 +2384,7 @@ enum LocalSystemInspector {
         status.hostsActive = hostsActive
 
         if installed {
-            let pidStr = (runReadOnlyCommand("/usr/bin/pgrep", args: ["-f", "\(QwenBridgeConstants.helperInstallPath) serve"]) ?? "")
+            let pidStr = (runReadOnlyCommand("/usr/bin/pgrep", args: ["-u", "0", "-fx", "\(QwenBridgeConstants.helperInstallPath) serve"]) ?? "")
                 .components(separatedBy: .newlines)
                 .first?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2375,8 +2405,9 @@ enum LocalSystemInspector {
                    let cert = QwenBridgeTrustTool.loadCertificate(fromPEMPath: QwenBridgeConstants.publicCACertPath) {
                     status.certTrusted = QwenBridgeTrustTool.sha1Hex(of: cert) == sha1
                         && QwenBridgeTrustTool.isTrustedInAdminDomain(cert)
+                        && QwenBridgeCertTool.isCertificateValid(atPEMPath: QwenBridgeConstants.publicCACertPath, minRemainingDays: 1)
                 } else {
-                    status.certTrusted = inSystemKeychain
+                    status.certTrusted = false
                 }
             } else {
                 status.certTrusted = false
@@ -2412,7 +2443,7 @@ enum LocalSystemInspector {
             guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dlDir) else { return 0 }
             return entries.filter { $0.hasPrefix("com_apple_MobileAsset_UAF_") }.count
         }()
-        let hostsText = (try? String(contentsOfFile: "/etc/hosts", encoding: .utf8)) ?? ""
+        let hostsText = (try? QwenBridgeHostsBlock.readHostsFileLossless(at: "/etc/hosts").content) ?? ""
         let parsed = AppleCDNSpeedupHostsHelper.inspectHostsContent(hostsText)
         return AppleCDNSpeedupState(
             activeUAFDownloadCount: activeCount,
@@ -3376,6 +3407,7 @@ enum ScenarioEvaluator {
     // 2. Siri ChatGPT Extension
     private static func evaluateChatGPTExtension(_ s: SystemEnvironmentSnapshot, probesLoading: Bool) -> ScenarioEvaluation {
         let chinaTrackBlocked = s.isChinaAITrackBlockingChatGPT
+        let onQwenOS = s.isOnQwenTrackOS
         let qwenBridgeHealthy = s.qwenBridge.installed && s.qwenBridge.running && s.qwenBridge.hostsActive && s.qwenBridge.certTrusted
         let gptOK = s.probes.chatgpt.isOK
         let siriOK = s.probes.siri.isOK
@@ -3394,23 +3426,39 @@ enum ScenarioEvaluator {
             } else {
                 let trackValue: String = {
                     if s.regionClass.isChinaMainland {
-                        return L("国行 \(s.regionClass.shortBadge)（27.3 扩展栏锁死千问）", ja: "中国本土版 \(s.regionClass.shortBadge)（27.3 は Qwen 固定）", en: "China \(s.regionClass.shortBadge) (27.3 locks extension slot to Qwen)")
+                        return onQwenOS
+                            ? L("国行 \(s.regionClass.shortBadge)（27.3 扩展栏锁死千问）", ja: "中国本土版 \(s.regionClass.shortBadge)（27.3 は Qwen 固定）", en: "China \(s.regionClass.shortBadge) (27.3 locks extension slot to Qwen)")
+                            : L("国行 \(s.regionClass.shortBadge)（需先解锁硬件区码）", ja: "中国本土版 \(s.regionClass.shortBadge)（先に地域コード解除が必要）", en: "China \(s.regionClass.shortBadge) (hardware region unlock required)")
                     }
                     if s.eligibility.effectiveAppStoreRegion == "CN" {
-                        return L("国区账单 CN（命中中国千问轨）", ja: "中国請求アカウント CN（Qwen 枠）", en: "China Billing CN (hits China Qwen track)")
+                        return onQwenOS
+                            ? L("国区账单 CN（命中中国千问轨）", ja: "中国請求アカウント CN（Qwen 枠）", en: "China Billing CN (hits China Qwen track)")
+                            : L("国区账单 CN（需切外区 Apple ID）", ja: "中国請求アカウント CN（海外 Apple Account が必要）", en: "China Billing CN (switch to overseas Apple Account)")
                     }
-                    if s.eligibility.hasStaleChinaGmsCacheAfterEligibilityCleared {
+                    if onQwenOS && s.eligibility.hasStaleChinaGmsCacheAfterEligibilityCleared {
                         return L("资格已脱离，扩展缓存仍为千问（需刷新并重启）", ja: "資格解除済み・Qwen キャッシュ残留（更新＋再起動）", en: "Eligibility cleared, Qwen cache remains (refresh & restart)")
                     }
-                    return L("中国大陆轨（千问 / Qwen）", ja: "中国本土枠（Qwen）", en: "China Mainland Track (Qwen)")
+                    return onQwenOS
+                        ? L("中国大陆轨（千问 / Qwen）", ja: "中国本土枠（Qwen）", en: "China Mainland Track (Qwen)")
+                        : L("中国大陆地区限制（需切海外地区与定位）", ja: "中国本土地域制限（海外設定・位置切替が必要）", en: "China Mainland region restriction (switch region & location)")
                 }()
-                checks0.append(ScenarioCheckItem(
-                    title: L("AI 区域轨道（千问 → ChatGPT）", ja: "AI リージョン枠（Qwen → ChatGPT）", en: "AI Region Track (Qwen → ChatGPT)"),
-                    value: trackValue,
-                    status: .fail,
-                    hint: s.regionClass.isChinaMainland
+                let trackHint: String = {
+                    if !onQwenOS {
+                        return s.regionClass.isChinaMainland
+                            ? L("先使用内置 RegionSpoof 解锁国行区码并重启，即可在系统设置中开启 ChatGPT 扩展。", ja: "内蔵 RegionSpoof で地域コードを解除して再起動すると、システム設定で ChatGPT 拡張を有効にできます。", en: "Unlock the China hardware region with built-in RegionSpoof and restart to enable the ChatGPT extension in System Settings.")
+                            : L("切换到外区 Apple ID 与海外定位并重启 1 次 Mac，即可启用 ChatGPT 扩展。", ja: "海外 Apple Account と海外位置へ切り替えて Mac を 1 回再起動すると ChatGPT 拡張を利用できます。", en: "Switch to an overseas Apple Account and overseas location, then restart your Mac once to enable the ChatGPT extension.")
+                    }
+                    return s.regionClass.isChinaMainland
                         ? L("可走「内置 RegionSpoof 切海外真 ChatGPT 轨」，也可点底部「免关 SIP 千问借壳」直接把千问换成 GPT / Claude / Gemini。", ja: "内蔵 RegionSpoof で海外 ChatGPT 枠へ切替えるか、下部の「SIP 不要 Qwen ブリッジ」で GPT / Claude / Gemini へ直接転送できます。", en: "Use built-in RegionSpoof to switch to the overseas ChatGPT track, or use Zero-SIP Qwen Bridge below to route Qwen directly to GPT / Claude / Gemini.")
                         : L("脱离中国账单/定位并刷新资格后重启 1 次 Mac，27.3 会自动重置扩展把千问切换为 ChatGPT。", ja: "中国の請求地域・位置を解除して資格を更新し Mac を 1 回再起動すると、27.3 が自動で Qwen から ChatGPT へ切り替えます。", en: "After clearing China billing/location and refreshing eligibility, restart your Mac once so macOS 27.3 resets the extension from Qwen to ChatGPT.")
+                }()
+                checks0.append(ScenarioCheckItem(
+                    title: onQwenOS
+                        ? L("AI 区域轨道（千问 → ChatGPT）", ja: "AI リージョン枠（Qwen → ChatGPT）", en: "AI Region Track (Qwen → ChatGPT)")
+                        : L("AI 硬件区码与地区资格", ja: "AI 地域コード・資格", en: "AI Region & Eligibility"),
+                    value: trackValue,
+                    status: .fail,
+                    hint: trackHint
                 ))
             }
         }
@@ -3433,21 +3481,33 @@ enum ScenarioEvaluator {
         let step0Blocker: String? = {
             guard chinaTrackBlocked else { return nil }
             if !s.eligibilityLockedFiles.isEmpty {
-                return L("旧方案资格文件被只读锁定，无法脱离千问轨；先一键解锁并刷新资格", ja: "旧方式の資格ファイルロックにより Qwen 枠から抜けられません。先にロック解除＆更新してください", en: "Legacy read-only lock on eligibility files prevents leaving the Qwen track; unlock and refresh eligibility first")
+                return onQwenOS
+                    ? L("旧方案资格文件被只读锁定，无法脱离千问轨；先一键解锁并刷新资格", ja: "旧方式の資格ファイルロックにより Qwen 枠から抜けられません。先にロック解除＆更新してください", en: "Legacy read-only lock on eligibility files prevents leaving the Qwen track; unlock and refresh eligibility first")
+                    : L("旧方案资格文件被只读锁定，先一键解锁并刷新资格", ja: "旧方式の資格ファイルロックが残っています。先にロック解除＆更新してください", en: "Legacy read-only lock on eligibility files; unlock and refresh eligibility first")
             }
             if s.regionClass.isChinaMainland {
-                return L("国行 CH/A 命中中国千问轨，先安装内置 RegionSpoof 伪装区码并重启切回海外轨", ja: "中国本土版 CH/A は Qwen 枠に固定されます。内蔵 RegionSpoof で地域コードを偽装して海外枠へ切り替えてください", en: "China CH/A hits the China Qwen track; install built-in RegionSpoof and restart to switch overseas")
+                return onQwenOS
+                    ? L("国行 CH/A 命中中国千问轨，先安装内置 RegionSpoof 伪装区码并重启切回海外轨", ja: "中国本土版 CH/A は Qwen 枠に固定されます。内蔵 RegionSpoof で地域コードを偽装して海外枠へ切り替えてください", en: "China CH/A hits the China Qwen track; install built-in RegionSpoof and restart to switch overseas")
+                    : L("国行 CH/A 受硬件区码限制，先安装内置 RegionSpoof 伪装区码并重启", ja: "中国本土版 CH/A はハードウェア地域コード制限があります。内蔵 RegionSpoof を導入し再起動してください", en: "China CH/A is hardware-region gated; install built-in RegionSpoof and restart")
             }
             if s.eligibility.effectiveAppStoreRegion == "CN" {
-                return L("当前「媒体与购买项目」为国区 CN，会命中千问轨；先切外区 Apple ID（免关 SIP）", ja: "「メディアと購入」が中国（CN）のため Qwen 枠になります。海外 Apple Account へ切り替えてください（SIP 不要）", en: "Media & Purchases is set to China (CN), which triggers the Qwen track; switch to an overseas Apple Account (no SIP change)")
+                return onQwenOS
+                    ? L("当前「媒体与购买项目」为国区 CN，会命中千问轨；先切外区 Apple ID（免关 SIP）", ja: "「メディアと購入」が中国（CN）のため Qwen 枠になります。海外 Apple Account へ切り替えてください（SIP 不要）", en: "Media & Purchases is set to China (CN), which triggers the Qwen track; switch to an overseas Apple Account (no SIP change)")
+                    : L("当前「媒体与购买项目」为国区 CN，先切外区 Apple ID（免关 SIP）", ja: "「メディアと購入」が中国（CN）です。海外 Apple Account へ切り替えてください（SIP 不要）", en: "Media & Purchases is set to China (CN); switch to an overseas Apple Account (no SIP change)")
             }
             if s.hasRegionSpoofKext && s.eligibility.isChinaPolicyActiveByEligibility {
-                return L("升级 27.3 后资格仍滞留在千问轨，刷新 AI 资格并重启 1 次 Mac 即可自动切回 ChatGPT", ja: "macOS 27.3 更新後に資格が Qwen 枠のまま残っています。AI 資格を更新して Mac を 1 回再起動すると ChatGPT へ戻ります", en: "Eligibility is still cached on the Qwen track after updating to 27.3; refresh AI eligibility and restart your Mac once for ChatGPT")
+                return onQwenOS
+                    ? L("升级 27.3 后资格仍滞留在千问轨，刷新 AI 资格并重启 1 次 Mac 即可自动切回 ChatGPT", ja: "macOS 27.3 更新後に資格が Qwen 枠のまま残っています。AI 資格を更新して Mac を 1 回再起動すると ChatGPT へ戻ります", en: "Eligibility is still cached on the Qwen track after updating to 27.3; refresh AI eligibility and restart your Mac once for ChatGPT")
+                    : L("区码扩展已安装，刷新 AI 资格并重启 1 次 Mac 即可生效", ja: "地域コード拡張は導入済みです。AI 資格を更新して Mac を 1 回再起動してください", en: "RegionSpoof is installed; refresh AI eligibility and restart your Mac once to apply")
             }
             if s.countrydCombined.contains("CN") {
-                return L("定位国家码仍为 CN，锁定海外定位并重启 1 次 Mac 即可脱离千问轨", ja: "位置国コードが CN のままです。海外位置をロックして Mac を 1 回再起動してください", en: "Location country code is still CN; lock an overseas location and restart your Mac once to leave the Qwen track")
+                return onQwenOS
+                    ? L("定位国家码仍为 CN，锁定海外定位并重启 1 次 Mac 即可脱离千问轨", ja: "位置国コードが CN のままです。海外位置をロックして Mac を 1 回再起動してください", en: "Location country code is still CN; lock an overseas location and restart your Mac once to leave the Qwen track")
+                    : L("定位国家码仍为 CN，锁定海外定位并重启 1 次 Mac", ja: "位置国コードが CN のままです。海外位置をロックして Mac を 1 回再起動してください", en: "Location country code is still CN; lock an overseas location and restart your Mac once")
             }
-            return L("系统扩展缓存仍停留在千问（CN），刷新服务并重启 1 次 Mac 即可重置为 ChatGPT", ja: "拡張キャッシュが Qwen（CN）のままです。サービスを更新し Mac を 1 回再起動すると ChatGPT へ切り替わります", en: "Extension cache is still on Qwen (CN); refresh services and restart your Mac once to reset to ChatGPT")
+            return onQwenOS
+                ? L("系统扩展缓存仍停留在千问（CN），刷新服务并重启 1 次 Mac 即可重置为 ChatGPT", ja: "拡張キャッシュが Qwen（CN）のままです。サービスを更新し Mac を 1 回再起動すると ChatGPT へ切り替わります", en: "Extension cache is still on Qwen (CN); refresh services and restart your Mac once to reset to ChatGPT")
+                : L("刷新服务并重启 1 次 Mac 后再检查系统设置中的 ChatGPT 扩展", ja: "サービスを更新し Mac を 1 回再起動してからシステム設定で ChatGPT 拡張を確認してください", en: "Refresh services and restart your Mac once, then check the ChatGPT extension in System Settings")
         }()
 
         let step1Blocker: String? = {

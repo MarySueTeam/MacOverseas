@@ -110,13 +110,74 @@ struct MacQwenBridgeHelperCLI {
         try ensureNoSymlink(path)
         let dir = (path as NSString).deletingLastPathComponent
         let tmp = (dir as NSString).appendingPathComponent(".tmp-\(UUID().uuidString)")
-        FileManager.default.createFile(atPath: tmp, contents: data, attributes: [.posixPermissions: Int(mode)])
-        chown(tmp, 0, 0)
-        chmod(tmp, mode)
-        if rename(tmp, path) != 0 {
-            try? FileManager.default.removeItem(atPath: tmp)
-            throw QwenBridgeCertError.commandFailed("原子写入失败：\(path)")
+        let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        guard fd >= 0 else {
+            throw QwenBridgeCertError.commandFailed("创建临时文件失败（errno=\(errno)）：\(path)")
         }
+        var fdOpen = true
+        var writeSucceeded = false
+        defer {
+            if fdOpen {
+                _ = close(fd)
+            }
+            if !writeSucceeded {
+                unlink(tmp)
+            }
+        }
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw QwenBridgeCertError.commandFailed("写入文件失败（errno=\(errno)）：\(path)")
+                }
+                written += n
+            }
+        }
+        _ = fchown(fd, 0, 0)
+        _ = fchmod(fd, mode)
+        if fsync(fd) != 0 {
+            throw QwenBridgeCertError.commandFailed("同步文件落盘失败（errno=\(errno)）：\(path)")
+        }
+        fdOpen = false
+        if close(fd) != 0 {
+            throw QwenBridgeCertError.commandFailed("关闭文件失败（errno=\(errno)）：\(path)")
+        }
+        if rename(tmp, path) != 0 {
+            throw QwenBridgeCertError.commandFailed("原子替换文件失败（errno=\(errno)）：\(path)")
+        }
+        writeSucceeded = true
+        let dirFD = open(dir, O_RDONLY)
+        if dirFD >= 0 {
+            _ = fsync(dirFD)
+            _ = close(dirFD)
+        }
+    }
+
+    private static func withHostsFileLock<T>(_ body: () throws -> T) throws -> T {
+        let lockDir = "/Library/Application Support/MacOverseas"
+        try? FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true)
+        let lockPath = (lockDir as NSString).appendingPathComponent(".hosts.lock")
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            return try body()
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            _ = close(fd)
+        }
+        _ = flock(fd, LOCK_EX)
+        return try body()
+    }
+
+    private static func writeStatusOnly(_ config: QwenBridgeConfig, running: Bool, pid: Int32?, hostsActive: Bool, certTrusted: Bool) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let status = config.toPublicSummary(running: running, pid: pid, hostsActive: hostsActive, certTrusted: certTrusted)
+        let statusData = try encoder.encode(status)
+        try writeAtomic(statusData, to: QwenBridgeConstants.statusPath, mode: 0o644)
     }
 
     private static func writeConfigAndStatus(_ config: QwenBridgeConfig, running: Bool, pid: Int32?, hostsActive: Bool, certTrusted: Bool) throws {
@@ -124,9 +185,7 @@ struct MacQwenBridgeHelperCLI {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let cfgData = try encoder.encode(config)
         try writeAtomic(cfgData, to: QwenBridgeConstants.configPath, mode: 0o600)
-        let status = config.toPublicSummary(running: running, pid: pid, hostsActive: hostsActive, certTrusted: certTrusted)
-        let statusData = try encoder.encode(status)
-        try writeAtomic(statusData, to: QwenBridgeConstants.statusPath, mode: 0o644)
+        try writeStatusOnly(config, running: running, pid: pid, hostsActive: hostsActive, certTrusted: certTrusted)
     }
 
     private static func flushDNSCache() {
@@ -135,7 +194,19 @@ struct MacQwenBridgeHelperCLI {
     }
 
     private static func daemonPID() -> Int32? {
-        let (code, out) = runShell("/usr/bin/pgrep", ["-f", "\(QwenBridgeConstants.helperInstallPath) serve"])
+        let (lc, lout) = runShell("/bin/launchctl", ["print", "system/\(QwenBridgeConstants.daemonLabel)"])
+        if lc == 0 {
+            for line in lout.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("pid = ") {
+                    let numStr = String(t.dropFirst("pid = ".count)).trimmingCharacters(in: .whitespaces)
+                    if let pid = Int32(numStr), pid > 0, kill(pid, 0) == 0 {
+                        return pid
+                    }
+                }
+            }
+        }
+        let (code, out) = runShell("/usr/bin/pgrep", ["-u", "0", "-fx", "\(QwenBridgeConstants.helperInstallPath) serve"])
         guard code == 0 else { return nil }
         for line in out.components(separatedBy: .newlines) {
             if let pid = Int32(line.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 {
@@ -143,6 +214,57 @@ struct MacQwenBridgeHelperCLI {
             }
         }
         return nil
+    }
+
+    private static func waitForDaemonExit(maxSeconds: Double = 3.5) {
+        let deadline = Date().addingTimeInterval(maxSeconds)
+        var sentTerm = false
+        while Date() < deadline {
+            guard let pid = daemonPID() else { return }
+            if !sentTerm && deadline.timeIntervalSinceNow < maxSeconds - 1.5 {
+                kill(pid, SIGTERM)
+                sentTerm = true
+            }
+            usleep(100_000)
+        }
+        if let pid = daemonPID() {
+            kill(pid, SIGKILL)
+            usleep(150_000)
+        }
+    }
+
+    private static func isExistingCertMaterialHealthy() -> Bool {
+        let fm = FileManager.default
+        let existingSHA1 = (try? String(contentsOfFile: QwenBridgeConstants.caSHA1Path, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() ?? ""
+        guard fm.fileExists(atPath: QwenBridgeConstants.caCertPath),
+              fm.fileExists(atPath: QwenBridgeConstants.leafP12Path),
+              fm.fileExists(atPath: QwenBridgeConstants.p12PassPath),
+              existingSHA1.count == 40,
+              isCertInSystemKeychain(sha1: existingSHA1) else {
+            return false
+        }
+        guard QwenBridgeCertTool.isCertificateValid(atPEMPath: QwenBridgeConstants.caCertPath, minRemainingDays: 30) else {
+            return false
+        }
+        let pass = (try? String(contentsOfFile: QwenBridgeConstants.p12PassPath, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return QwenBridgeCertTool.isPKCS12LeafValid(atP12Path: QwenBridgeConstants.leafP12Path, passphrase: pass, minRemainingDays: 30)
+    }
+
+    private static func truncateLogIfNeeded() {
+        let path = QwenBridgeConstants.logPath
+        let maxBytes: UInt64 = 5 * 1024 * 1024
+        let keepBytes = 256 * 1024
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? UInt64,
+              size > maxBytes,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            return
+        }
+        let tail = Data(data.suffix(keepBytes))
+        try? writeAtomic(tail, to: path, mode: 0o644)
     }
 
     private static func isCertInSystemKeychain(sha1: String) -> Bool {
@@ -169,7 +291,7 @@ struct MacQwenBridgeHelperCLI {
     }
 
     private static func hostsBlockActive() -> Bool {
-        guard let content = try? String(contentsOfFile: "/private/etc/hosts", encoding: .utf8) else { return false }
+        guard let (content, _) = try? QwenBridgeHostsBlock.readHostsFileLossless(at: "/private/etc/hosts") else { return false }
         return QwenBridgeHostsBlock.containsBlock(in: content)
     }
 
@@ -197,8 +319,9 @@ struct MacQwenBridgeHelperCLI {
         chown(QwenBridgeConstants.certsDirectory, 0, 0)
         chmod(QwenBridgeConstants.certsDirectory, 0o700)
 
-        // Stop existing daemon cleanly before replacing binary/certs.
+        // Stop existing daemon cleanly and wait for port 443 release before replacing binary/certs.
         _ = runShell("/bin/launchctl", ["bootout", "system/\(QwenBridgeConstants.daemonLabel)"])
+        waitForDaemonExit()
 
         // Install our verified binary into root-owned directory.
         let selfPath = CommandLine.arguments[0]
@@ -206,15 +329,8 @@ struct MacQwenBridgeHelperCLI {
         try writeAtomic(selfData, to: QwenBridgeConstants.helperInstallPath, mode: 0o755)
         _ = runShell("/usr/bin/xattr", ["-dr", "com.apple.quarantine", QwenBridgeConstants.helperInstallPath])
 
-        // Reuse existing per-machine constrained CA + leaf cert if files are intact & cert is in System.keychain.
-        let existingSHA1 = (try? String(contentsOfFile: QwenBridgeConstants.caSHA1Path, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .uppercased() ?? ""
-        let hasExistingCertMaterial = fm.fileExists(atPath: QwenBridgeConstants.caCertPath)
-            && fm.fileExists(atPath: QwenBridgeConstants.leafP12Path)
-            && fm.fileExists(atPath: QwenBridgeConstants.p12PassPath)
-            && existingSHA1.count == 40
-            && isCertInSystemKeychain(sha1: existingSHA1)
+        // Reuse existing per-machine constrained CA + leaf cert only if intact, present in System.keychain, and >= 30 days valid.
+        let hasExistingCertMaterial = isExistingCertMaterialHealthy()
 
         if !hasExistingCertMaterial {
             revokeExistingCAIfPresent(skipTrustRemove: deferTrust)
@@ -268,10 +384,12 @@ struct MacQwenBridgeHelperCLI {
         let alreadyTrusted = isCertTrustedInSystemKeychain()
         try writeConfigAndStatus(merged, running: false, pid: nil, hostsActive: false, certTrusted: alreadyTrusted)
 
-        // Apply /private/etc/hosts marker block atomically.
-        let origHosts = (try? String(contentsOfFile: "/private/etc/hosts", encoding: .utf8)) ?? ""
-        let updatedHosts = QwenBridgeHostsBlock.applyBlock(to: origHosts)
-        try writeAtomic(Data(updatedHosts.utf8), to: "/private/etc/hosts", mode: 0o644)
+        // Apply /private/etc/hosts marker block atomically under lock without losing non-UTF-8 lines.
+        try withHostsFileLock {
+            let (origHosts, enc) = try QwenBridgeHostsBlock.readHostsFileLossless(at: "/private/etc/hosts")
+            let updatedHosts = QwenBridgeHostsBlock.applyBlock(to: origHosts)
+            try writeAtomic(QwenBridgeHostsBlock.encodeHostsContent(updatedHosts, encoding: enc), to: "/private/etc/hosts", mode: 0o644)
+        }
         flushDNSCache()
 
         // Install & bootstrap LaunchDaemon.
@@ -328,12 +446,18 @@ struct MacQwenBridgeHelperCLI {
             throw QwenBridgeCertError.invalidMaterial("服务商地址或模型名称为空。")
         }
 
-        // If the daemon is stopped or the app bundle carries an updated helper binary, run full
-        // in-place upgrade (reuses existing constrained CA + secrets and swaps in the new binary).
-        if let pid = daemonPID(), isInstalledBinaryUpToDate() {
-            try writeConfigAndStatus(merged, running: true, pid: pid, hostsActive: hostsBlockActive(), certTrusted: isCertTrustedInSystemKeychain())
+        // Only take the zero-downtime SIGHUP fast-path when binary, hosts block, public CA mirror,
+        // and certificate validity are all healthy; otherwise run full self-healing install.
+        let canHotReload = daemonPID() != nil
+            && isInstalledBinaryUpToDate()
+            && hostsBlockActive()
+            && FileManager.default.fileExists(atPath: QwenBridgeConstants.publicCACertPath)
+            && isExistingCertMaterialHealthy()
+        if canHotReload, let pid = daemonPID() {
+            let trusted = isCertTrustedInSystemKeychain()
+            try writeConfigAndStatus(merged, running: true, pid: pid, hostsActive: true, certTrusted: trusted)
             kill(pid, SIGHUP)
-            let needTrustFlag = (deferTrust && !isCertTrustedInSystemKeychain()) ? 1 : 0
+            let needTrustFlag = (deferTrust && !trusted) ? 1 : 0
             print("updated|pid:\(pid)|model:\(merged.effectiveModel)|need_trust:\(needTrustFlag)")
         } else {
             try runInstall(configInputPath: configInputPath, deferTrust: deferTrust)
@@ -366,10 +490,28 @@ struct MacQwenBridgeHelperCLI {
         if !skipTrustRemove && fm.fileExists(atPath: QwenBridgeConstants.caCertPath) {
             _ = runShell("/usr/bin/security", ["remove-trusted-cert", "-d", QwenBridgeConstants.caCertPath])
         }
+        var sha1s = Set<String>()
         if let sha1 = try? String(contentsOfFile: QwenBridgeConstants.caSHA1Path, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased(),
            sha1.count == 40 {
+            sha1s.insert(sha1)
+        }
+        // Sweep any orphaned MacOverseas QwenBridge Local CA certificates in System.keychain even if ca.sha1 was deleted.
+        let (fc, fout) = runShell("/usr/bin/security", [
+            "find-certificate", "-a", "-Z", "-c", "MacOverseas QwenBridge Local CA",
+            "/Library/Keychains/System.keychain",
+        ])
+        if fc == 0 {
+            for line in fout.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("SHA-1 hash:") {
+                    let h = t.dropFirst("SHA-1 hash:".count).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    if h.count == 40 { sha1s.insert(h) }
+                }
+            }
+        }
+        for sha1 in sha1s {
             _ = runShell("/usr/bin/security", ["delete-certificate", "-Z", sha1, "/Library/Keychains/System.keychain"])
         }
     }
@@ -377,20 +519,20 @@ struct MacQwenBridgeHelperCLI {
     private static func runUninstall(skipTrustRemove: Bool) throws {
         try requireRoot()
         _ = runShell("/bin/launchctl", ["bootout", "system/\(QwenBridgeConstants.daemonLabel)"])
-        if let pid = daemonPID() {
-            kill(pid, SIGTERM)
-        }
+        waitForDaemonExit()
 
         let fm = FileManager.default
         if fm.fileExists(atPath: QwenBridgeConstants.daemonPlistPath) {
             try? fm.removeItem(atPath: QwenBridgeConstants.daemonPlistPath)
         }
 
-        // Remove our dedicated /private/etc/hosts marker block (preserves everything else, including AppleCDN block!).
-        if let origHosts = try? String(contentsOfFile: "/private/etc/hosts", encoding: .utf8),
-           QwenBridgeHostsBlock.containsBlock(in: origHosts) {
-            let cleaned = QwenBridgeHostsBlock.removeBlock(from: origHosts)
-            try writeAtomic(Data(cleaned.utf8), to: "/private/etc/hosts", mode: 0o644)
+        // Remove our dedicated /private/etc/hosts marker block losslessly under lock.
+        try withHostsFileLock {
+            let (origHosts, enc) = try QwenBridgeHostsBlock.readHostsFileLossless(at: "/private/etc/hosts")
+            if QwenBridgeHostsBlock.containsBlock(in: origHosts) {
+                let cleaned = QwenBridgeHostsBlock.removeBlock(from: origHosts)
+                try writeAtomic(QwenBridgeHostsBlock.encodeHostsContent(cleaned, encoding: enc), to: "/private/etc/hosts", mode: 0o644)
+            }
         }
         flushDNSCache()
 
@@ -398,6 +540,9 @@ struct MacQwenBridgeHelperCLI {
         cleanupLegacyLeafIdentityFromSystemKeychain()
         revokeExistingCAIfPresent(skipTrustRemove: skipTrustRemove)
 
+        if fm.fileExists(atPath: QwenBridgeConstants.logPath) {
+            try? fm.removeItem(atPath: QwenBridgeConstants.logPath)
+        }
         if fm.fileExists(atPath: QwenBridgeConstants.baseDirectory) {
             try? fm.removeItem(atPath: QwenBridgeConstants.baseDirectory)
         }
@@ -437,6 +582,7 @@ struct MacQwenBridgeHelperCLI {
 
     private static func runServe() throws {
         try requireRoot()
+        truncateLogIfNeeded()
         let config = loadInstalledConfig() ?? .defaultConfig
         let pass = try String(contentsOfFile: QwenBridgeConstants.p12PassPath, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -448,8 +594,8 @@ struct MacQwenBridgeHelperCLI {
         activeOrchestrator = orchestrator
         activeServer = server
 
-        // Update status.json with live running PID.
-        try? writeConfigAndStatus(config, running: true, pid: getpid(), hostsActive: hostsBlockActive(), certTrusted: isCertTrustedInSystemKeychain())
+        // Update status.json only (never rewrite config.json from the daemon to avoid clobbering updates or leaking secrets).
+        try? writeStatusOnly(config, running: true, pid: getpid(), hostsActive: hostsBlockActive(), certTrusted: isCertTrustedInSystemKeychain())
 
         // Install SIGHUP handler for zero-downtime config hot-reload.
         signal(SIGHUP, SIG_IGN)
@@ -457,7 +603,7 @@ struct MacQwenBridgeHelperCLI {
         hupSource.setEventHandler {
             if let fresh = loadInstalledConfig() {
                 activeOrchestrator?.updateConfig(fresh)
-                try? writeConfigAndStatus(fresh, running: true, pid: getpid(), hostsActive: hostsBlockActive(), certTrusted: isCertTrustedInSystemKeychain())
+                try? writeStatusOnly(fresh, running: true, pid: getpid(), hostsActive: hostsBlockActive(), certTrusted: isCertTrustedInSystemKeychain())
                 fputs("[QwenBridge] Reloaded config: \(fresh.provider.rawValue)/\(fresh.effectiveModel)\n", stderr)
             }
         }

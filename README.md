@@ -116,7 +116,7 @@
 |---|---|---|---|
 | **Siri AI / Apple 智能** | **仅 Apple Silicon（Intel 不支持）** + **macOS 15.1+**（中文 / 日语界面 **15.4+**） | 国行 `CH/A` 用内置 `enableMacosAI` 伪装 `LL/A` + 内置一键海外定位 + 外区 ID + 代理 TUN/PCC | 仅国行需调 SIP（外版免） |
 | **Siri ChatGPT 扩展** | **仅 Apple Silicon（Intel 不支持）** + **macOS 15.2+** | 依赖 Apple 智能前置 + OpenAI 支持地区节点（避开香港/大陆）+ 进程走 TUN | 同上 |
-| **Siri 使用任何模型** *(即将发版)* | **仅 Apple Silicon** + **macOS 27.3+ 国区千问轨** | 免关 SIP 本地桥接，将 macOS 27.3+ 国区千问扩展接入 **Claude / DeepSeek / GPT / Gemini / 任意自定义模型**并支持实时 SSE 流式传输；**登录内置双模式**：无中国大陆手机号可点「免手机号一键本地授权」，有 `+86` 手机号也可原样透传官方千问登录（需处于国区千问轨，会取舍 Apple News / 国际版地图 / 原生 ChatGPT 等海外功能；海外机详情见下方 FAQ） | **无需关闭 SIP** |
+| **Siri 使用任何模型** | **仅 Apple Silicon** + **macOS 27.3+ 国区千问轨** | 免关 SIP 本地桥接，将 macOS 27.3+ 国区千问扩展接入 **Claude / DeepSeek / GPT / Gemini / 任意自定义模型**并支持实时 SSE 流式传输；**登录内置双模式**：无中国大陆手机号可点「免手机号一键本地授权」，有 `+86` 手机号也可原样透传官方千问登录（需处于国区千问轨，会取舍 Apple News / 国际版地图 / 原生 ChatGPT 等海外功能；海外机详情见下方 FAQ） | **无需关闭 SIP** |
 | **Apple News & News+** | macOS 13+ | 软件内置一键切美区定位与地区（保留中文/日语界面）+ 美/英/加/澳出口校验 | **无需关闭 SIP** |
 | **国际版苹果地图 & 3D** | macOS 13+ | 软件内置一键切旧金山解锁国际服、3D 建筑、街景与海外公交，去掉高德标 | **无需关闭 SIP** |
 | **聚焦搜索与国际天气** | macOS 13+ | 切换系统地区与 `countryd` 至海外 + 代理放行 `*.smoot.apple.com` | **无需关闭 SIP** |
@@ -209,7 +209,7 @@
 ### 3. 网络请求与隐私说明
 
 - 应用不含任何统计埋点或广告 SDK，不收集、不上传个人身份信息。
-- 体检期间会向以下外部端点发起必要只读请求：`api.github.com` / `github.com`（连通性与 Star 数检查）、Apple 公开探针域名（`ls.apple.com`、`guzzoni.apple.com`、`gs-loc.apple.com`、`apple-relay.*`、`mask-api.icloud.com`、`updates.cdn-apple.com`）、`chatgpt.com/cdn-cgi/trace`，以及 `my.ippure.com`（不可达时自动降级 `ipinfo.io`）用于评估出口纯净度。
+- 体检期间会向以下外部端点发起必要只读请求：`api.github.com` / `github.com`（连通性与 Star 数检查）、Apple 公开探针域名（`ls.apple.com`、`guzzoni.apple.com`、`gs-loc.apple.com`、`apple-relay.*`、`mask-api.icloud.com`、`updates.cdn-apple.com`）、`cp4.cloudflare.com`（仅本地 DNS 解析检测 Fake-IP）、`chatgpt.com/cdn-cgi/trace`，以及 `my.ippure.com`（不可达时自动降级 `ipinfo.io`）用于评估出口纯净度。
 - 仅当你主动配置并启用 **「Siri 使用任何模型（千问桥接）」** 时，本地守护进程与配置弹窗才会向你自行填写的模型 API 端点（如 OpenAI / Anthropic / Gemini / xAI / DeepSeek 或自定义地址）发起模型拉取、连通测试与对话转发请求，并通过系统 DNS 或公共 DNS（`223.5.5.5` / `119.29.29.29` / `1.1.1.1`）绕过 `/etc/hosts` 透传官方千问 `+86` OAuth 登录（选择「免手机号一键本地授权」时零数据发往阿里）；API Key 仅以 `0600` 权限保存在本机，绝不写入脱敏报告或日志。
 - 完整公网 IP 仅在内存中完成分流比对后即刻脱敏为 `a.b.*.*` 并丢弃，界面展示、脱敏报告与 AI 提示词均不包含完整真实 IP、经纬度坐标、密码、API Key 或订阅链接（出口为 `CN` 或非代理本地家宽直连时进一步隐藏 ASN、运营商与城市信息）。
 - 使用「交给 AI 全搞定」时，脱敏指令会写入本机仅当前用户可读文件 `~/Library/Caches/MacOverseas/ai-handoff-latest.md`（权限 `0600`）；若主动点击网页版 AI（如 ChatGPT / Claude / Grok / Perplexity），脱敏指令会经由 URL 参数传给对应网页。

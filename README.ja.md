@@ -118,7 +118,7 @@ Apple News や海外版マップのために誤って SIP を無効化したり�
 |---|---|---|---|
 | **Siri AI / Apple Intelligence** | **Apple シリコン限定（Intel 不可）** + **macOS 15.1+**（日本語 / 中国語は **15.4+**） | 中国本土版 `CH/A` は内蔵 `enableMacosAI` で `LL/A` 偽装 + 内蔵海外位置ロック + 海外 Apple Account + プロキシ TUN/PCC | 中国本土版のみ一部調整（海外版は不要） |
 | **Siri ChatGPT 拡張機能** | **Apple シリコン限定（Intel 不可）** + **macOS 15.2+** | Apple Intelligence 前提 + OpenAI 対応地域ノード（香港・中国本土を回避）+ プロセス TUN 経由 | 同上 |
-| **Siri で任意モデル** *(近日公開)* | **Apple シリコン限定** + **macOS 27.3+ 中国本土 Qwen トラック** | SIP 不要のローカルブリッジで macOS 27.3+ 中国版 Qwen 拡張を **Claude / DeepSeek / GPT / Gemini / 任意の OpenAI・Anthropic 互換モデル**へリアルタイム SSE 接続。**サインイン 2 モード対応**：中国の `+86` 電話番号不要の「ワンクリックローカル認証」と公式 Qwen 透過ログインの両方に対応（中国地域トラックが必要なため海外機能とのトレードオフあり・詳細は下の FAQ 参照） | **SIP 無効化不要** |
+| **Siri で任意モデル** | **Apple シリコン限定** + **macOS 27.3+ 中国本土 Qwen トラック** | SIP 不要のローカルブリッジで macOS 27.3+ 中国版 Qwen 拡張を **Claude / DeepSeek / GPT / Gemini / 任意の OpenAI・Anthropic 互換モデル**へリアルタイム SSE 接続。**サインイン 2 モード対応**：中国の `+86` 電話番号不要の「ワンクリックローカル認証」と公式 Qwen 透過ログインの両方に対応（中国地域トラックが必要なため海外機能とのトレードオフあり・詳細は下の FAQ 参照） | **SIP 無効化不要** |
 | **Apple News & News+** | macOS 13+ | 内蔵エンジンで米国位置＆地域へワンクリック切替（日本語/中国語 UI 維持）+ US/GB/CA/AU 出口検証 | **SIP 無効化不要** |
 | **海外版 Apple マップ & 3D** | macOS 13+ | 内蔵エンジンでサンフランシスコへ切替し海外サーバー・3D 建築・Look Around・海外乗換を有効化（高徳ロゴ除去） | **SIP 無効化不要** |
 | **Spotlight 検索 & 海外天気** | macOS 13+ | システム地域と `countryd` を海外へ切替 + `*.smoot.apple.com` を海外プロキシ経由 | **SIP 無効化不要** |
@@ -209,7 +209,7 @@ Apple News や海外版マップのために誤って SIP を無効化したり�
 ### 3. 外部通信とプライバシーについて
 
 - 本アプリは分析 SDK や広告 SDK を一切含まず、個人情報を収集・送信しません。
-- 診断時には以下の公開エンドポイントへ必要な読み取り専用リクエストのみを送信します：`api.github.com` / `github.com`（到達性・Star 数確認）、Apple 公開プローブ（`ls.apple.com`、`guzzoni.apple.com`、`gs-loc.apple.com`、`apple-relay.*`、`mask-api.icloud.com`、`updates.cdn-apple.com`）、`chatgpt.com/cdn-cgi/trace`、および清浄度評価用の `my.ippure.com`（到達不可時は `ipinfo.io` へ自動フォールバック）。
+- 診断時には以下の公開エンドポイントへ必要な読み取り専用リクエストのみを送信します：`api.github.com` / `github.com`（到達性・Star 数確認）、Apple 公開プローブ（`ls.apple.com`、`guzzoni.apple.com`、`gs-loc.apple.com`、`apple-relay.*`、`mask-api.icloud.com`、`updates.cdn-apple.com`）、`cp4.cloudflare.com`（Fake-IP 判定用の DNS 解決のみ）、`chatgpt.com/cdn-cgi/trace`、および清浄度評価用の `my.ippure.com`（到達不可時は `ipinfo.io` へ自動フォールバック）。
 - ユーザーが **「Siri で任意モデル（Qwen ブリッジ）」** を明示的に設定・有効化した場合のみ、ローカルデーモンと設定モーダルが指定の LLM API エンドポイント（OpenAI / Anthropic / Gemini / xAI / DeepSeek またはカスタム URL）へモデル一覧取得・接続テスト・会話転送を行い、公式 Qwen `+86` 透過サインイン時のみシステム DNS または公開 DNS（`223.5.5.5` / `119.29.29.29` / `1.1.1.1`）で `/etc/hosts` を回避します（「電話番号不要のローカル認証」では認証データをアリババ側へ一切送信しません）。API キーは端末内 `0600` でのみ保存され、診断レポートやログへは一切出力されません。
 - グローバル IP の完全な値はメモリ上で出口比較した直後に `a.b.*.*` へマスクして破棄され、画面表示・診断レポート・AI プロンプトのいずれにも実 IP・正確な緯度経度・パスワード・API キー・購読 URL は含まれません（出口が `CN` またはプロキシなしのローカル直結回線の場合は都市・ISP・ASN も自動的に非表示にします）。
 - 「AI におまかせ」利用時は、匿名化済みプロンプトを本ユーザーのみ読み取り可能な `~/Library/Caches/MacOverseas/ai-handoff-latest.md`（権限 `0600`）へ保存します。Web 版 AI（ChatGPT / Claude / Grok / Perplexity 等）を明示的にクリックした場合のみ、匿名化済みプロンプトが URL パラメータ経由で渡されます。

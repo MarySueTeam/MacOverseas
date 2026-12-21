@@ -2,8 +2,46 @@
 // Multi-provider LLM chat, vision, web search, and image generation/editing client
 // for MacOverseas QwenBridge (OpenAI, Anthropic, Gemini, Grok, DeepSeek, Custom).
 
+import Darwin
 import Foundation
 import SystemConfiguration
+
+/// Thread-safe cooperative cancellation token allowing NWConnection disconnects to cancel in-flight upstream LLM tasks.
+final class QwenStreamCancellation {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var handlers: [() -> Void] = []
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func register(_ handler: @escaping () -> Void) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            handler()
+            return
+        }
+        handlers.append(handler)
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        let list = handlers
+        handlers.removeAll()
+        lock.unlock()
+        for fn in list { fn() }
+    }
+}
 
 struct QwenToolCall: Equatable {
     let name: String
@@ -124,6 +162,53 @@ enum QwenBridgeLLMClient {
 
     // MARK: - Build Chat Request
 
+    private static func isDeepSeekReasonerModel(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        return lower.contains("reasoner") || lower.contains("deepseek-r1") || lower.contains("r1-") || lower.contains("thinking")
+    }
+
+    private static func usesOpenAIMaxCompletionTokens(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        return lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4") || lower.hasPrefix("gpt-5")
+    }
+
+    private static func hasExplicitImageIntent(in messages: [QwenMessage]) -> Bool {
+        guard let lastUser = messages.last(where: { $0.role == "user" }) else { return false }
+        let text = lastUser.parts.compactMap(\.textValue).joined(separator: " ").lowercased()
+        guard !text.isEmpty else { return false }
+        let triggers = [
+            "画一", "画张", "画幅", "帮我画", "给我画", "生成图", "生成一张", "配图", "改图", "修图", "插画", "海报",
+            "draw ", "paint ", "generate an image", "create an image", "make an image", "render an image", "edit this image",
+            "描いて", "画像を生成", "イラスト", "絵を描",
+        ]
+        return triggers.contains { text.contains($0) }
+    }
+
+    /// Strips `.imageRef` placeholders, drops empty messages, and coalesces adjacent same-role turns
+    /// so Anthropic Messages and Google Gemini APIs never fail with HTTP 400 on empty parts or consecutive roles.
+    static func normalizedMessagesForProvider(_ messages: [QwenMessage]) -> [QwenMessage] {
+        var out: [QwenMessage] = []
+        for m in messages {
+            let kept: [QwenMessagePart] = m.parts.compactMap { part in
+                switch part {
+                case .text(let t):
+                    return t.isEmpty ? nil : .text(t)
+                case .image(let mime, let b64):
+                    return b64.isEmpty ? nil : .image(mime: mime, base64: b64)
+                case .imageRef:
+                    return nil
+                }
+            }
+            guard !kept.isEmpty else { continue }
+            if let last = out.last, last.role == m.role {
+                out[out.count - 1].parts.append(contentsOf: kept)
+            } else {
+                out.append(QwenMessage(role: m.role, parts: kept))
+            }
+        }
+        return out
+    }
+
     static func buildChatRequest(
         config: QwenBridgeConfig,
         systemPrompt: String,
@@ -142,6 +227,8 @@ enum QwenBridgeLLMClient {
             throw QwenUpstreamError(statusCode: nil, message: "未填写模型名称。")
         }
         let apiKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMessages = normalizedMessagesForProvider(messages)
+        let effectiveMessages = cleanMessages.isEmpty ? messages : cleanMessages
 
         let urlStr: String
         var headers: [String: String] = [
@@ -161,7 +248,7 @@ enum QwenBridgeLLMClient {
                 }
             }
             headers["anthropic-version"] = "2023-06-01"
-            let anthropicMsgs: [[String: Any]] = messages.map { m in
+            let anthropicMsgs: [[String: Any]] = effectiveMessages.compactMap { m in
                 let blocks: [[String: Any]] = m.parts.compactMap { part in
                     switch part {
                     case .text(let t): return ["type": "text", "text": t]
@@ -170,6 +257,7 @@ enum QwenBridgeLLMClient {
                     case .imageRef: return nil
                     }
                 }
+                guard !blocks.isEmpty else { return nil }
                 return ["role": m.role, "content": blocks]
             }
             body = [
@@ -206,7 +294,7 @@ enum QwenBridgeLLMClient {
             if !apiKey.isEmpty {
                 headers["x-goog-api-key"] = apiKey
             }
-            let contents: [[String: Any]] = messages.map { m in
+            let contents: [[String: Any]] = effectiveMessages.compactMap { m in
                 let parts: [[String: Any]] = m.parts.compactMap { part in
                     switch part {
                     case .text(let t): return ["text": t]
@@ -214,6 +302,7 @@ enum QwenBridgeLLMClient {
                     case .imageRef: return nil
                     }
                 }
+                guard !parts.isEmpty else { return nil }
                 return ["role": m.role == "assistant" ? "model" : "user", "parts": parts]
             }
             body = [
@@ -223,10 +312,10 @@ enum QwenBridgeLLMClient {
             if let maxTokens {
                 body["generationConfig"] = ["maxOutputTokens": maxTokens]
             }
-            // Gemini Google Search cannot be combined with functionDeclarations in the same request.
-            if includeWebSearch && !includeImageTool {
-                body["tools"] = [["google_search": [String: Any]()]]
-            } else if includeImageTool {
+            // Gemini native API cannot mix google_search and functionDeclarations in a single request:
+            // prioritize google_search when web search is enabled unless the user explicitly asks to draw/edit an image.
+            let preferImageToolOnGemini = includeImageTool && (!includeWebSearch || hasExplicitImageIntent(in: effectiveMessages))
+            if preferImageToolOnGemini {
                 body["tools"] = [[
                     "functionDeclarations": [[
                         "name": "generate_image",
@@ -234,6 +323,8 @@ enum QwenBridgeLLMClient {
                         "parameters": geminiSchema(imageToolParameters),
                     ]],
                 ]]
+            } else if includeWebSearch {
+                body["tools"] = [["google_search": [String: Any]()]]
             }
 
         case .openaiResponses:
@@ -241,7 +332,7 @@ enum QwenBridgeLLMClient {
             if !apiKey.isEmpty {
                 headers["Authorization"] = "Bearer \(apiKey)"
             }
-            let inputItems: [[String: Any]] = messages.map { m in
+            let inputItems: [[String: Any]] = effectiveMessages.compactMap { m in
                 let contentParts: [[String: Any]] = m.parts.compactMap { part in
                     switch part {
                     case .text(let t):
@@ -251,6 +342,7 @@ enum QwenBridgeLLMClient {
                     case .imageRef: return nil
                     }
                 }
+                guard !contentParts.isEmpty else { return nil }
                 return ["role": m.role, "content": contentParts]
             }
             body = [
@@ -284,11 +376,12 @@ enum QwenBridgeLLMClient {
                 headers["Authorization"] = "Bearer \(apiKey)"
             }
             var chatMsgs: [[String: Any]] = [["role": "system", "content": systemPrompt]]
-            for m in messages {
+            for m in effectiveMessages {
                 let filtered = m.parts.filter {
                     if case .imageRef = $0 { return false }
                     return true
                 }
+                guard !filtered.isEmpty else { continue }
                 let allText = filtered.allSatisfy { $0.textValue != nil }
                 if allText {
                     let joined = filtered.compactMap(\.textValue).joined(separator: "\n")
@@ -310,8 +403,14 @@ enum QwenBridgeLLMClient {
                 "messages": chatMsgs,
                 "stream": stream,
             ]
-            if let maxTokens { body["max_tokens"] = maxTokens }
-            if config.provider == .deepseek {
+            if let maxTokens {
+                if usesOpenAIMaxCompletionTokens(model) {
+                    body["max_completion_tokens"] = maxTokens
+                } else {
+                    body["max_tokens"] = maxTokens
+                }
+            }
+            if config.provider == .deepseek && !isDeepSeekReasonerModel(model) {
                 body["thinking"] = ["type": "disabled"]
             }
             var tools: [[String: Any]] = []
@@ -356,13 +455,25 @@ enum QwenBridgeLLMClient {
             var citations: [QwenURLCitation] = []
             var seenURLs = Set<String>()
             var completedReply: QwenLLMReply?
-            for line in trimmed.components(separatedBy: .newlines) where line.hasPrefix("data:") {
+            var openAIToolCalls: [Int: (name: String, args: String)] = [:]
+            var pendingEventName = ""
+            for rawLine in trimmed.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                if line.isEmpty {
+                    pendingEventName = ""
+                    continue
+                }
+                if line.hasPrefix("event:") {
+                    pendingEventName = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces).lowercased()
+                    continue
+                }
+                guard line.hasPrefix("data:") else { continue }
                 let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 if payload.isEmpty || payload == "[DONE]" { continue }
                 if let d = payload.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     let eventType = obj["type"] as? String ?? ""
-                    if eventType == "error" {
+                    if eventType == "error" || pendingEventName == "error" {
                         let msg = extractUpstreamErrorObject(obj["error"])
                             ?? extractUpstreamErrorObject(obj["message"])
                             ?? "上游返回错误事件"
@@ -389,8 +500,28 @@ enum QwenBridgeLLMClient {
                         pieces.append(delta)
                         continue
                     }
+                    if eventType == "content_block_delta",
+                       let delta = obj["delta"] as? [String: Any],
+                       (delta["type"] as? String) == "text_delta",
+                       let text = delta["text"] as? String, !text.isEmpty {
+                        pieces.append(text)
+                        continue
+                    }
                     if let errText = extractUpstreamErrorObject(obj["error"]) {
                         throw QwenUpstreamError(statusCode: statusCode, message: "上游报错：\(errText)")
+                    }
+                    if let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
+                       let delta = first["delta"] as? [String: Any],
+                       let calls = delta["tool_calls"] as? [[String: Any]] {
+                        for call in calls {
+                            let fn = call["function"] as? [String: Any]
+                            let fnName = (fn?["name"] as? String) ?? ""
+                            let idx = (call["index"] as? Int) ?? (fnName.isEmpty ? (openAIToolCalls.keys.max() ?? 0) : openAIToolCalls.count)
+                            var cur = openAIToolCalls[idx] ?? ("", "")
+                            if !fnName.isEmpty { cur.name = fnName }
+                            if let a = fn?["arguments"] as? String, !a.isEmpty { cur.args += a }
+                            openAIToolCalls[idx] = cur
+                        }
                     }
                     let parsed = extractReplyFromJSON(obj)
                     if !parsed.text.isEmpty { pieces.append(parsed.text) }
@@ -407,8 +538,13 @@ enum QwenBridgeLLMClient {
                     citations: done.citations
                 )
             }
+            let tools: [QwenToolCall] = openAIToolCalls
+                .sorted(by: { $0.key < $1.key })
+                .compactMap { (_, v) in
+                    v.name.isEmpty ? nil : QwenToolCall(name: v.name, arguments: parseJSONArguments(v.args))
+                }
             let text = QwenProtocol.stripLeadingThinking(pieces.joined())
-            return QwenLLMReply(text: text, toolCalls: [], citations: citations)
+            return QwenLLMReply(text: text, toolCalls: tools, citations: citations)
         }
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -582,9 +718,16 @@ enum QwenBridgeLLMClient {
 
     // MARK: - Real-Time Streaming Chat Client (4 Wire Formats + Safe Fallback)
 
-    /// Filters leading `<think>...</think>` / `<reasoning>...</reasoning>` blocks and JSON-wrapped replies
+    /// Filters leading `<think>`/`<thinking>`/`<thought>`/`<reasoning>` blocks and JSON-wrapped replies
     /// on the fly while streaming normal answer chunks immediately with near-zero latency.
     struct LiveTextFilter {
+        private static let thinkingTags: [(open: String, close: String)] = [
+            ("<think>", "</think>"),
+            ("<thinking>", "</thinking>"),
+            ("<thought>", "</thought>"),
+            ("<reasoning>", "</reasoning>"),
+        ]
+
         private enum State {
             case leading
             case insideTag(closing: String)
@@ -610,25 +753,26 @@ enum QwenBridgeLLMClient {
                     state = .leading
                     return after.isEmpty ? "" : push(after)
                 }
+                // Keep only a short suffix window to match split closing tags in O(1) memory/time.
+                let keepLen = closing.count
+                if buffer.count > keepLen * 2 {
+                    buffer = String(buffer.suffix(keepLen))
+                }
                 return ""
             case .leading:
                 buffer += chunk
                 let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return "" }
                 let lower = trimmed.lowercased()
-                if lower.hasPrefix("<think>") {
-                    state = .insideTag(closing: "</think>")
-                    let rest = String(trimmed.dropFirst("<think>".count))
-                    buffer = ""
-                    return rest.isEmpty ? "" : push(rest)
+                for tag in Self.thinkingTags {
+                    if lower.hasPrefix(tag.open) {
+                        state = .insideTag(closing: tag.close)
+                        let rest = String(trimmed.dropFirst(tag.open.count))
+                        buffer = ""
+                        return rest.isEmpty ? "" : push(rest)
+                    }
                 }
-                if lower.hasPrefix("<reasoning>") {
-                    state = .insideTag(closing: "</reasoning>")
-                    let rest = String(trimmed.dropFirst("<reasoning>".count))
-                    buffer = ""
-                    return rest.isEmpty ? "" : push(rest)
-                }
-                if "<think>".hasPrefix(lower) || "<reasoning>".hasPrefix(lower) {
+                if Self.thinkingTags.contains(where: { $0.open.hasPrefix(lower) }) {
                     return ""
                 }
                 if trimmed.hasPrefix("{") {
@@ -649,10 +793,13 @@ enum QwenBridgeLLMClient {
         let sem = DispatchSemaphore(value: 0)
 
         private let lock = NSLock()
+        private var closed = false
         private(set) var statusCode = 0
         private(set) var isSSEContentType = false
         private(set) var rawBuffer = Data()
+        private let maxRawBufferBytes = 4 * 1024 * 1024
         private var lineBuffer = Data()
+        private var pendingEventName = ""
         private var textFilter = LiveTextFilter()
 
         private var pieces: [String] = []
@@ -660,7 +807,7 @@ enum QwenBridgeLLMClient {
         private var upstreamError: QwenUpstreamError?
         private var transportError: Error?
         private var sawAnySSELine = false
-        private(set) var emittedAnyDelta = false
+        private var emittedAnyDelta = false
 
         // Incremental tool call accumulators across OpenAI Chat / Responses / Anthropic / Gemini
         private var openAIToolCalls: [Int: (name: String, args: String)] = [:]
@@ -674,6 +821,18 @@ enum QwenBridgeLLMClient {
             self.onTextDelta = onTextDelta
         }
 
+        var didEmit: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return emittedAnyDelta
+        }
+
+        func close() {
+            lock.lock()
+            closed = true
+            lock.unlock()
+        }
+
         private func addCitation(url rawURL: String?, title rawTitle: String?) {
             guard citations.count < 8,
                   let url = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -685,7 +844,7 @@ enum QwenBridgeLLMClient {
         }
 
         private func emitLiveText(_ rawText: String) {
-            guard !rawText.isEmpty else { return }
+            guard !closed, !rawText.isEmpty else { return }
             pieces.append(rawText)
             let safeChunk = textFilter.push(rawText)
             if !safeChunk.isEmpty {
@@ -696,6 +855,11 @@ enum QwenBridgeLLMClient {
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
             lock.lock()
+            if closed {
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
             if let http = response as? HTTPURLResponse {
                 statusCode = http.statusCode
                 let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
@@ -708,14 +872,19 @@ enum QwenBridgeLLMClient {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             lock.lock()
             defer { lock.unlock() }
+            guard !closed else { return }
             if (200..<300).contains(statusCode) {
-                rawBuffer.append(data)
+                if !sawAnySSELine && rawBuffer.count < maxRawBufferBytes {
+                    let remaining = maxRawBufferBytes - rawBuffer.count
+                    rawBuffer.append(data.prefix(remaining))
+                }
                 lineBuffer.append(data)
                 while let nl = lineBuffer.firstIndex(of: 0x0A) {
                     let lineData = lineBuffer[..<nl]
                     lineBuffer.removeSubrange(...nl)
                     let line = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
                     processLine(line)
+                    if closed { return }
                 }
             } else if rawBuffer.count < 65536 {
                 let remaining = 65536 - rawBuffer.count
@@ -725,7 +894,7 @@ enum QwenBridgeLLMClient {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             lock.lock()
-            if !lineBuffer.isEmpty && (200..<300).contains(statusCode) {
+            if !closed && !lineBuffer.isEmpty && (200..<300).contains(statusCode) {
                 let tail = String(decoding: lineBuffer, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
                 lineBuffer.removeAll()
                 processLine(tail)
@@ -736,8 +905,19 @@ enum QwenBridgeLLMClient {
         }
 
         private func processLine(_ line: String) {
+            if line.isEmpty {
+                pendingEventName = ""
+                return
+            }
+            if line.hasPrefix("event:") {
+                pendingEventName = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces).lowercased()
+                return
+            }
             guard line.hasPrefix("data:") else { return }
-            sawAnySSELine = true
+            if !sawAnySSELine {
+                sawAnySSELine = true
+                rawBuffer.removeAll(keepingCapacity: false)
+            }
             let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             guard !payload.isEmpty && payload != "[DONE]" else { return }
             guard let d = payload.data(using: .utf8),
@@ -746,15 +926,22 @@ enum QwenBridgeLLMClient {
             let eventType = obj["type"] as? String ?? ""
 
             // 1. Error events across providers
-            if eventType == "error" {
+            if eventType == "error" || pendingEventName == "error" {
                 let msg = QwenBridgeLLMClient.extractUpstreamErrorObject(obj["error"])
                     ?? QwenBridgeLLMClient.extractUpstreamErrorObject(obj["message"])
                     ?? "上游返回错误事件"
                 upstreamError = QwenUpstreamError(statusCode: statusCode, message: "上游报错：\(msg)")
                 return
             }
-            if eventType == "response.failed" {
+            if eventType == "response.failed" || eventType == "response.incomplete" {
                 let resp = obj["response"] as? [String: Any]
+                if eventType == "response.incomplete", let resp {
+                    let parsed = QwenBridgeLLMClient.extractReplyFromJSON(resp)
+                    if !parsed.text.isEmpty || !parsed.toolCalls.isEmpty || !parsed.citations.isEmpty {
+                        completedReply = parsed
+                        return
+                    }
+                }
                 let msg = QwenBridgeLLMClient.extractUpstreamErrorObject(resp?["error"])
                     ?? QwenBridgeLLMClient.extractUpstreamErrorObject(obj["error"])
                     ?? "上游响应失败"
@@ -771,6 +958,11 @@ enum QwenBridgeLLMClient {
                 emitLiveText(delta)
                 return
             }
+            if eventType == "response.output_text.annotation.added", let ann = obj["annotation"] as? [String: Any] {
+                let cite = (ann["url_citation"] as? [String: Any]) ?? ann
+                addCitation(url: cite["url"] as? String, title: cite["title"] as? String)
+                return
+            }
             if eventType == "response.output_item.added",
                let item = obj["item"] as? [String: Any],
                (item["type"] as? String) == "function_call",
@@ -785,6 +977,23 @@ enum QwenBridgeLLMClient {
                var cur = responsesToolItems[itemID] {
                 cur.args += delta
                 responsesToolItems[itemID] = cur
+                return
+            }
+            if eventType == "response.function_call_arguments.done",
+               let itemID = obj["item_id"] as? String,
+               let finalArgs = obj["arguments"] as? String,
+               var cur = responsesToolItems[itemID] {
+                cur.args = finalArgs
+                responsesToolItems[itemID] = cur
+                return
+            }
+            if eventType == "response.output_item.done",
+               let item = obj["item"] as? [String: Any],
+               (item["type"] as? String) == "function_call",
+               let itemID = item["id"] as? String,
+               let name = item["name"] as? String {
+                let args = (item["arguments"] as? String) ?? responsesToolItems[itemID]?.args ?? ""
+                responsesToolItems[itemID] = (name, args)
                 return
             }
             if eventType == "response.completed", let resp = obj["response"] as? [String: Any] {
@@ -934,6 +1143,7 @@ enum QwenBridgeLLMClient {
         allowWebSearch: Bool,
         maxTokens: Int? = nil,
         retryDelay: TimeInterval = 0.8,
+        cancellation: QwenStreamCancellation? = nil,
         onTextDelta: @escaping (String) -> Void
     ) throws -> QwenLLMReply {
         let nowNote = formattedCurrentTimeNote()
@@ -948,7 +1158,9 @@ enum QwenBridgeLLMClient {
 
         var lastError: Error?
         for (idx, step) in attempts.enumerated() {
-            var emitted = false
+            if cancellation?.isCancelled == true {
+                throw QwenUpstreamError(statusCode: nil, message: "客户端已取消请求。")
+            }
             let req = try buildChatRequest(
                 config: config,
                 systemPrompt: fullSystem,
@@ -961,27 +1173,42 @@ enum QwenBridgeLLMClient {
 
             for retry in 0...1 {
                 let attemptStart = Date()
+                let delegate = StreamingSSEDelegate { delta in
+                    onTextDelta(delta)
+                }
                 do {
-                    let delegate = StreamingSSEDelegate { delta in
-                        emitted = true
-                        onTextDelta(delta)
-                    }
                     let session = makeSession(timeout: timeout, delegate: delegate)
                     defer { session.finishTasksAndInvalidate() }
                     let task = session.dataTask(with: req)
+                    cancellation?.register {
+                        delegate.close()
+                        task.cancel()
+                    }
+                    if cancellation?.isCancelled == true {
+                        delegate.close()
+                        task.cancel()
+                        throw QwenUpstreamError(statusCode: nil, message: "客户端已取消请求。")
+                    }
                     task.resume()
                     if delegate.sem.wait(timeout: .now() + timeout + 2) == .timedOut {
+                        delegate.close()
                         task.cancel()
                         throw QwenUpstreamError(statusCode: nil, message: "请求超时（\(Int(timeout)) 秒），请检查代理节点或 API 地址。")
                     }
+                    if cancellation?.isCancelled == true {
+                        delegate.close()
+                        throw QwenUpstreamError(statusCode: nil, message: "客户端已取消请求。")
+                    }
                     return try delegate.finalizeReply()
                 } catch let err as QwenUpstreamError {
+                    let didEmit = delegate.didEmit
                     lastError = err
-                    if !emitted && retry == 0 && err.isTransientRetryable && Date().timeIntervalSince(attemptStart) < retryBudget {
+                    if cancellation?.isCancelled == true { throw err }
+                    if !didEmit && retry == 0 && err.isTransientRetryable && Date().timeIntervalSince(attemptStart) < retryBudget {
                         if retryDelay > 0 { Thread.sleep(forTimeInterval: retryDelay) }
                         continue
                     }
-                    if !emitted && err.isStreamRejected {
+                    if !didEmit && err.isStreamRejected {
                         return try callChat(
                             config: config,
                             systemPrompt: systemPrompt,
@@ -992,7 +1219,7 @@ enum QwenBridgeLLMClient {
                             retryDelay: retryDelay
                         )
                     }
-                    if !emitted && idx < attempts.count - 1 && err.isToolsRejected {
+                    if !didEmit && idx < attempts.count - 1 && err.isToolsRejected {
                         break
                     }
                     throw err
@@ -1101,13 +1328,186 @@ enum QwenBridgeLLMClient {
         throw QwenUpstreamError(statusCode: statusCode, message: "绘图接口未返回可用图片")
     }
 
+    private static func isBlockedPrivateOrLoopbackIP(_ host: String) -> Bool {
+        var clean = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if clean.hasPrefix("[") && clean.hasSuffix("]") && clean.count >= 2 {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pct = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pct])
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, clean, &addr4) == 1 {
+            let ip = UInt32(bigEndian: addr4.s_addr)
+            let a = (ip >> 24) & 0xFF
+            let b = (ip >> 16) & 0xFF
+            if a == 0 || a == 10 || a == 127 || a >= 224 { return true }
+            if a == 169 && b == 254 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 100 && (64...127).contains(b) { return true }
+            return false
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, clean, &addr6) == 1 {
+            let bytes: [UInt8] = withUnsafeBytes(of: &addr6) { Array($0) }
+            guard bytes.count == 16 else { return true }
+            let allZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            if allZero || isLoopback { return true }
+            if (bytes[0] & 0xFE) == 0xFC { return true } // fc00::/7 ULA
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true } // fe80::/10 link-local
+            if bytes[0] == 0xFF { return true } // multicast
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+                let mapped = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                return isBlockedPrivateOrLoopbackIP(mapped)
+            }
+            return false
+        }
+        return false
+    }
+
+    /// Validates an upstream-supplied image download URL against SSRF (strictly HTTPS, non-loopback,
+    /// non-private/link-local, non-self-looping Qwen hosts).
+    static func validateExternalImageURL(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" else {
+            throw QwenUpstreamError(statusCode: nil, message: "拒绝下载非 HTTPS 图片链接（安全拦截）")
+        }
+        guard let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty else {
+            throw QwenUpstreamError(statusCode: nil, message: "拒绝下载缺少主机名的图片链接")
+        }
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || QwenBridgeConstants.allowedHosts.contains(host)
+            || isBlockedPrivateOrLoopbackIP(host) {
+            throw QwenUpstreamError(statusCode: nil, message: "拒绝访问本机或内网图片链接（SSRF 拦截）")
+        }
+    }
+
+    private static func verifyResolvedHostIsPublic(_ host: String) throws {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return }
+        defer { freeaddrinfo(first) }
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            if let sa = info.pointee.ai_addr {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, info.pointee.ai_addrlen, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostBuf)
+                    // Allow Clash Fake-IP (198.18.0.0/15) for proxied public hosts, but block loopback/LAN/link-local.
+                    if isBlockedPrivateOrLoopbackIP(ip) {
+                        throw QwenUpstreamError(statusCode: nil, message: "图片链接解析至本机或内网地址（SSRF 拦截）")
+                    }
+                }
+            }
+            cur = info.pointee.ai_next
+        }
+    }
+
+    private final class BoundedImageDownloadDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+        let maxBytes: Int
+        let sem = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private(set) var statusCode = 0
+        private(set) var buffer = Data()
+        private(set) var error: Error?
+
+        init(maxBytes: Int = 12 * 1024 * 1024) {
+            self.maxBytes = maxBytes
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let target = request.url else {
+                completionHandler(nil)
+                return
+            }
+            do {
+                try QwenBridgeLLMClient.validateExternalImageURL(target)
+                if let h = target.host { try QwenBridgeLLMClient.verifyResolvedHostIsPublic(h) }
+                completionHandler(request)
+            } catch let err {
+                lock.lock()
+                error = err
+                lock.unlock()
+                completionHandler(nil)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            lock.lock()
+            if let http = response as? HTTPURLResponse {
+                statusCode = http.statusCode
+            }
+            let expected = response.expectedContentLength
+            if expected > Int64(maxBytes) {
+                error = QwenUpstreamError(statusCode: statusCode, message: "生成图片体积超过 12 MB 上限")
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            if buffer.count + data.count > maxBytes {
+                error = QwenUpstreamError(statusCode: statusCode, message: "生成图片体积超过 12 MB 上限")
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            buffer.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError err: Error?) {
+            lock.lock()
+            if error == nil, let err {
+                error = QwenUpstreamError(statusCode: nil, message: "下载生成图片失败：\(err.localizedDescription)")
+            }
+            lock.unlock()
+            sem.signal()
+        }
+    }
+
+    private static func downloadValidatedExternalImage(url: URL, timeout: TimeInterval) throws -> Data {
+        try validateExternalImageURL(url)
+        if let h = url.host {
+            try verifyResolvedHostIsPublic(h)
+        }
+        var dlReq = URLRequest(url: url)
+        dlReq.httpMethod = "GET"
+        dlReq.setValue("image/*", forHTTPHeaderField: "Accept")
+        dlReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let delegate = BoundedImageDownloadDelegate(maxBytes: 12 * 1024 * 1024)
+        let session = makeSession(timeout: timeout, delegate: delegate)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.dataTask(with: dlReq)
+        task.resume()
+        if delegate.sem.wait(timeout: .now() + timeout + 2) == .timedOut {
+            task.cancel()
+            throw QwenUpstreamError(statusCode: nil, message: "下载生成图片超时")
+        }
+        if let err = delegate.error { throw err }
+        guard (200..<300).contains(delegate.statusCode), !delegate.buffer.isEmpty else {
+            throw QwenUpstreamError(statusCode: delegate.statusCode, message: "下载生成图片失败（HTTP \(delegate.statusCode)）")
+        }
+        return delegate.buffer
+    }
+
     static func generateImageBytes(
         config: QwenBridgeConfig,
         prompt: String,
         referenceImages: [(mime: String, base64: String)]
     ) throws -> Data {
         guard let target = config.resolvedImageTarget() else {
-            throw QwenUpstreamError(statusCode: nil, message: "未配置绘图模型，请在设置中开启并填写绘图模型。")
+            throw QwenUpstreamError(statusCode: nil, message: "未配置绘图模型或缺少对应服务商的独立 API Key，请在设置中检查。")
         }
         let req = try buildImageRequest(target: target, prompt: prompt, referenceImages: referenceImages)
         let (status, data) = try executeWithRetry(request: req, timeout: config.effectiveTimeout)
@@ -1120,15 +1520,7 @@ enum QwenBridgeLLMClient {
             return imgData
         }
         if let urlStr = parsed.url, let url = URL(string: urlStr) {
-            var dlReq = URLRequest(url: url)
-            dlReq.httpMethod = "GET"
-            dlReq.setValue("image/*", forHTTPHeaderField: "Accept")
-            dlReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            let (dlStatus, dlData) = try executeWithRetry(request: dlReq, timeout: max(15, config.effectiveTimeout / 2))
-            guard (200..<300).contains(dlStatus), !dlData.isEmpty else {
-                throw QwenUpstreamError(statusCode: dlStatus, message: "下载生成图片失败（HTTP \(dlStatus)）")
-            }
-            return dlData
+            return try downloadValidatedExternalImage(url: url, timeout: max(15, config.effectiveTimeout / 2))
         }
         throw QwenUpstreamError(statusCode: nil, message: "绘图结果为空")
     }
@@ -1261,41 +1653,102 @@ enum QwenBridgeLLMClient {
         return (chatModels, imageModels)
     }
 
-    static func fetchAvailableModels(config: QwenBridgeConfig) -> (ok: Bool, chatModels: [String], imageModels: [String], summary: String) {
+    private static func localizedText(_ zh: String, ja: String, en: String, lang: String) -> String {
+        switch lang {
+        case "ja": return ja
+        case "en": return en
+        default: return zh
+        }
+    }
+
+    private static func localizedErrorSummary(_ error: Error, lang: String) -> String {
+        if lang == "zh-Hans" { return error.localizedDescription }
+        if let up = error as? QwenUpstreamError {
+            if let code = up.statusCode {
+                switch code {
+                case 401, 403:
+                    return localizedText(up.message, ja: "認証エラー（HTTP \(code)）：API Key または権限を確認してください。", en: "Authentication error (HTTP \(code)): check your API Key and permissions.", lang: lang)
+                case 404:
+                    return localizedText(up.message, ja: "エンドポイントまたはモデルが見つかりません（HTTP 404）。URL と形式を確認してください。", en: "Endpoint or model not found (HTTP 404): verify the API URL, format, and model name.", lang: lang)
+                case 429:
+                    return localizedText(up.message, ja: "レート制限またはクォータ超過（HTTP 429）。しばらく待ってから再試行してください。", en: "Rate limited or quota exceeded (HTTP 429). Retry shortly or check account balance.", lang: lang)
+                case 502, 503, 504, 520, 521, 522, 523, 524:
+                    return localizedText(up.message, ja: "上流ゲートウェイが一時的に利用できません（HTTP \(code)）。しばらくして再試行してください。", en: "Upstream gateway temporarily unavailable (HTTP \(code)). Please retry shortly.", lang: lang)
+                default:
+                    return localizedText(up.message, ja: "上流エラー（HTTP \(code)）", en: "Upstream error (HTTP \(code))", lang: lang)
+                }
+            }
+            if up.message.contains("超时") {
+                return localizedText(up.message, ja: "リクエストがタイムアウトしました。プロキシや API URL を確認してください。", en: "Request timed out. Check your proxy node or API URL.", lang: lang)
+            }
+            if up.message.contains("无法连接") {
+                return localizedText(up.message, ja: "モデルサービスに接続できません。ネットワークやプロキシを確認してください。", en: "Could not reach the model endpoint. Check your network or proxy.", lang: lang)
+            }
+            if up.message.contains("接口地址无效") || up.message.contains("URL") {
+                return localizedText(up.message, ja: "API URL が無効です。エンドポイント設定を確認してください。", en: "Invalid API URL. Check your endpoint configuration.", lang: lang)
+            }
+        }
+        return error.localizedDescription
+    }
+
+    static func fetchAvailableModels(config: QwenBridgeConfig, language: String = "zh-Hans") -> (ok: Bool, chatModels: [String], imageModels: [String], summary: String) {
         do {
             let req = try buildModelsRequest(config: config)
             let (status, data) = try executeWithRetry(request: req, timeout: 12)
             let result = try parseModelsResponse(statusCode: status, data: data, apiFormat: config.apiFormat)
             let total = result.chatModels.count + result.imageModels.count
             if total == 0 {
-                return (false, [], [], "该接口未返回可用模型列表，可手动输入模型名。")
+                return (false, [], [], localizedText(
+                    "该接口未返回可用模型列表，可手动输入模型名。",
+                    ja: "利用可能なモデル一覧が返りませんでした。モデル名を手動で入力してください。",
+                    en: "Endpoint returned no available models. Enter a model name manually.",
+                    lang: language
+                ))
             }
-            return (true, result.chatModels, result.imageModels, "已检测到 \(result.chatModels.count) 个对话模型" + (result.imageModels.isEmpty ? "" : "、\(result.imageModels.count) 个绘图模型"))
+            let summary = localizedText(
+                "已检测到 \(result.chatModels.count) 个对话模型" + (result.imageModels.isEmpty ? "" : "、\(result.imageModels.count) 个绘图模型"),
+                ja: "会話モデル \(result.chatModels.count) 件" + (result.imageModels.isEmpty ? "" : "・画像モデル \(result.imageModels.count) 件") + "を検出",
+                en: "Found \(result.chatModels.count) chat model(s)" + (result.imageModels.isEmpty ? "" : " and \(result.imageModels.count) image model(s)"),
+                lang: language
+            )
+            return (true, result.chatModels, result.imageModels, summary)
         } catch {
-            return (false, [], [], error.localizedDescription)
+            return (false, [], [], localizedErrorSummary(error, lang: language))
         }
     }
 
-    static func testConnection(config: QwenBridgeConfig) -> (ok: Bool, summary: String) {
+    static func testConnection(config: QwenBridgeConfig, language: String = "zh-Hans") -> (ok: Bool, summary: String) {
         let testMsg = [QwenMessage(role: "user", parts: [.text("Reply with OK only.")])]
         var probeCfg = config
         probeCfg.timeoutSeconds = min(config.timeoutSeconds, 25)
         do {
+            // Omit tight maxTokens cap so reasoning models (o3/gpt-5/gemini-2.5-pro/deepseek-reasoner)
+            // don't exhaust their token budget on hidden reasoning and return empty text.
             let reply = try callChat(
                 config: probeCfg,
                 systemPrompt: "Reply concisely with OK.",
                 messages: testMsg,
                 allowImageTool: false,
                 allowWebSearch: false,
-                maxTokens: 256
+                maxTokens: nil
             )
             let preview = String(reply.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
             if preview.isEmpty {
-                return (false, "接口返回 HTTP 200 但未解析到模型回复，请检查协议格式（Responses / Chat）或接口地址。")
+                return (false, localizedText(
+                    "接口返回 HTTP 200 但未解析到模型回复，请检查协议格式（Responses / Chat）或接口地址。",
+                    ja: "HTTP 200 は返りましたが応答本文を解析できませんでした。API 形式（Responses / Chat）や URL を確認してください。",
+                    en: "Received HTTP 200 but could not parse a model reply. Check API format (Responses / Chat) or endpoint URL.",
+                    lang: language
+                ))
             }
-            return (true, "\(config.provider.shortLabel) · \(config.effectiveModel) 连通成功（回复：\(preview)）")
+            return (true, localizedText(
+                "\(config.provider.shortLabel) · \(config.effectiveModel) 连通成功（回复：\(preview)）",
+                ja: "\(config.provider.shortLabel) · \(config.effectiveModel) 接続成功（応答：\(preview)）",
+                en: "\(config.provider.shortLabel) · \(config.effectiveModel) connected (reply: \(preview))",
+                lang: language
+            ))
         } catch {
-            return (false, error.localizedDescription)
+            return (false, localizedErrorSummary(error, lang: language))
         }
     }
 

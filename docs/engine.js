@@ -134,12 +134,57 @@
     const issues = [];
     const ok = [];
 
-    const regionMatch = raw.match(/国行机型[（(]([A-Z/]+)[)）]|CH\/A/);
+    const regionMatch = raw.match(/国行机型[（(]([A-Z/]+)[)）]|中国本土モデル[（(]([A-Z/]+)[)）]|China Mainland(?:\s*\(([A-Z/]+)\))?|CH\/A/);
     const spoofedMatch = raw.match(/RegionSpoof\.kext=(?:true|present)/i);
     if (regionMatch && !spoofedMatch) {
-      issues.push({ level: "blocker", title: "国行 CH/A 设备硬件区码未伪装", fix: "仅解锁 Apple 智能 / 新 Siri 时需要用 enableMacosAI 伪装 LL/A；解锁 Apple News / 国际地图完全无需关 SIP。" });
+      issues.push({ level: "blocker", title: "国行 CH/A 设备硬件区码未伪装", fix: "仅解锁 Apple 智能 / 新 Siri 时需要用 enableMacosAI 伪装 LL/A（或 macOS 27.3+ 免关 SIP 用千问桥接）；解锁 Apple News / 国际地图完全无需关 SIP。" });
     } else if (spoofedMatch) {
       ok.push("已检测到 RegionSpoof.kext（区码伪装层已就绪）");
+    }
+
+    if (/EXTERNAL_BOOT_DRIVE/i.test(raw)) {
+      issues.push({ level: "blocker", title: "检测到外置硬盘启动限制（EXTERNAL_BOOT_DRIVE）", fix: "Apple 官方策略禁止从外置 SSD 启动的 macOS 开启 Apple 智能与 ChatGPT 扩展（与 kext 无关），请从 Mac 内置硬盘启动系统。" });
+    }
+
+    const locksMatch = raw.match(/EligibilityLocks:\s*([^\n]+)/i);
+    if (locksMatch && !/^(?:none|无|なし)$/i.test(locksMatch[1].trim())) {
+      const hasSchg = /schg/i.test(locksMatch[1]);
+      issues.push({
+        level: "blocker",
+        title: hasSchg ? "检测到旧方案资格文件存在 schg 系统锁" : "检测到旧方案资格文件存在 uchg 只读锁",
+        fix: "在 Mac解锁助手点「一键解锁旧锁并刷新资格」；若桌面态报 Operation not permitted，请在恢复模式解除后再刷新。"
+      });
+    }
+
+    if (/AITrack=CN_STALE_GMS\(Qwen\)/i.test(raw)) {
+      issues.push({ level: "warn", title: "资格已脱离中国轨，但扩展缓存仍停留在千问（CN_STALE_GMS）", fix: "刷新服务并重启 1 次 Mac，macOS 27.3 会自动将扩展槽重置为 ChatGPT。" });
+    } else if (/AITrack=CN\(Qwen\)/i.test(raw)) {
+      const qbHealthy = /QwenBridge[^:\n]*:[^\n]*running=true[^\n]*hosts=true[^\n]*cert=true/i.test(raw);
+      if (!qbHealthy) {
+        issues.push({ level: "info", title: "当前处于 macOS 27.3+ 中国千问轨（CN(Qwen)）", fix: "可免关 SIP 启用「Siri 使用任何模型（千问桥接）」接入 Claude / DeepSeek / GPT / Gemini，或安装 RegionSpoof 切回海外 ChatGPT 轨。" });
+      }
+    }
+
+    const qbLine = raw.match(/QwenBridge[^\n]*/i);
+    if (qbLine && !/not_installed/i.test(qbLine[0])) {
+      const q = qbLine[0];
+      if (/running=false|hosts=false|cert=false/i.test(q)) {
+        issues.push({ level: "blocker", title: "千问桥接已安装但状态不完整（服务未运行 / hosts 或 CA 未就绪）", fix: "打开 Mac解锁助手 → Siri 使用任何模型，点击「重新启用桥接」自动修复，或点「停用并彻底清理」。" });
+      } else if (/SystemQwen=disabled/i.test(q)) {
+        issues.push({ level: "warn", title: "千问桥接运行中，但系统设置尚未开启「千问」扩展", fix: "前往「系统设置 → Apple 智能与 Siri → 扩展 → 千问」，开启「使用千问」并完成登录。" });
+      } else if (/HelperOutdated=true/i.test(q)) {
+        issues.push({ level: "warn", title: "千问桥接本地组件版本落后于当前应用", fix: "打开 Mac解锁助手 → Siri 使用任何模型，点击「升级并热更新」原地升级。" });
+      } else if (/running=true/i.test(q)) {
+        ok.push("免关 SIP 千问桥接运行正常");
+      }
+    }
+
+    if (/AppStore=CN\b/i.test(raw)) {
+      issues.push({ level: "warn", title: "媒体与购买项目（App Store）当前为国区 CN", fix: "解锁外区 Apple 智能 / ChatGPT / TV+ 时，在「系统设置 → Apple 账户 → 媒体与购买项目」切换外区 Apple ID（不影响主 iCloud 照片）。" });
+    }
+
+    if (/tileGroup=(?:高德|AutoNavi|中国国内)/i.test(raw)) {
+      issues.push({ level: "warn", title: "苹果地图仍处于高德国内服（GeoServices）", fix: "在 Mac解锁助手一键切海外定位、开启代理 TUN 放行 ls.apple.com，并在安全回退重置地图缓存。" });
     }
 
     if (/AMFI_Bypass=true|amfi_get_out_of_my_way=1/i.test(raw)) {
@@ -160,11 +205,11 @@
       }
     }
 
-    if (/仅系统 HTTP\/SOCKS 代理/.test(raw)) {
+    if (/仅系统 HTTP\/SOCKS 代理|システムプロキシのみ|System Proxy Only/i.test(raw)) {
       issues.push({ level: "blocker", title: "当前仅开启了系统代理（未开 TUN / 增强模式）", fix: "地图后台 geod、Siri 与 PCC 守护进程不走普通 HTTP 系统代理，请打开代理软件的 TUN / 增强模式。" });
-    } else if (/已开 TUN \+ 系统代理双开/.test(raw)) {
+    } else if (/已开 TUN \+ 系统代理双开|TUN \+ システムプロキシ併用|TUN \+ System Proxy/i.test(raw)) {
       issues.push({ level: "warn", title: "同时开启了 TUN 与系统代理双开", fix: "若使用 Surge，请只开「增强模式」并关闭「设为系统代理」。" });
-    } else if (/已开启 TUN/.test(raw)) {
+    } else if (/已开启 TUN|TUN 有効|TUN Active/i.test(raw)) {
       ok.push("代理已开启 TUN / 增强模式");
     }
 
@@ -203,7 +248,7 @@
     if (/Apple Model CDN.*slow_proxied|Apple Model CDN.*误走慢速代理/i.test(raw)) {
       issues.push({ level: "warn", title: "Apple 模型下载 CDN（updates.cdn-apple.com）疑似误走慢速海外代理", fix: "容易导致 Apple 智能模型下载卡在 13%！请在代理规则顶部加入 DOMAIN-SUFFIX,cdn-apple.com,DIRECT，并在 Mihomo dns.fake-ip-filter 追加 +.cdn-apple.com（资格与 Siri/PCC 仍走外区代理）。" });
     }
-    const cleanMatch = raw.match(/Proxy Cleanliness:\s*(\d+)\/100/i);
+    const cleanMatch = raw.match(/(?:Proxy Cleanliness|Purity|网络纯净度|ネットワーク清浄度)[^0-9\n]*(\d+)\s*\/\s*100/i);
     if (cleanMatch) {
       const score = parseInt(cleanMatch[1], 10);
       if (score < 40) {

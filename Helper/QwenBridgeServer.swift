@@ -140,15 +140,25 @@ enum QwenHTTPParser {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            headers[name.lowercased()] = value
+            let lower = name.lowercased()
+            if lower == "cookie", let existing = headers[lower], !existing.isEmpty {
+                headers[lower] = "\(existing); \(value)"
+            } else {
+                headers[lower] = value
+            }
             rawHeaders.append((name, value))
         }
 
-        let bodySlice = Data(buffer[headerEnd.upperBound...])
+        let bodyStart = headerEnd.upperBound
+        let availableBodyBytes = buffer.endIndex - bodyStart
         if let te = headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
+            if availableBodyBytes > maxBodyBytes * 2 {
+                return .invalid("Chunked body too large")
+            }
+            let bodySlice = Data(buffer[bodyStart...])
             switch decodeChunkedBody(bodySlice) {
             case .incomplete:
-                return bodySlice.count > maxBodyBytes ? .invalid("Chunked body too large") : .incomplete
+                return availableBodyBytes > maxBodyBytes ? .invalid("Chunked body too large") : .incomplete
             case .invalid(let msg):
                 return .invalid(msg)
             case .complete(let decoded):
@@ -156,14 +166,23 @@ enum QwenHTTPParser {
             }
         }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        let contentLength: Int
+        if let clRaw = headers["content-length"] {
+            let trimmedCL = clRaw.trimmingCharacters(in: .whitespaces)
+            guard !trimmedCL.isEmpty, trimmedCL.allSatisfy({ $0.isASCII && $0.isNumber }), let parsedCL = Int(trimmedCL) else {
+                return .invalid("Invalid Content-Length")
+            }
+            contentLength = parsedCL
+        } else {
+            contentLength = 0
+        }
         if contentLength < 0 || contentLength > maxBodyBytes {
             return .invalid("Invalid Content-Length")
         }
-        if bodySlice.count < contentLength {
+        if availableBodyBytes < contentLength {
             return .incomplete
         }
-        let body = Data(bodySlice.prefix(contentLength))
+        let body = contentLength == 0 ? Data() : Data(buffer[bodyStart..<(bodyStart + contentLength)])
         return .complete(QwenHTTPRequest(method: method, path: path, httpVersion: version, headers: headers, rawHeaders: rawHeaders, body: body))
     }
 
@@ -251,6 +270,65 @@ enum QwenDirectPassthrough {
         return list
     }
 
+    /// RFC 1035 compliant DNS name skipper supporting pure labels, pure pointers (`0xC0`),
+    /// and hybrid label+pointer sequences (common in CDN CNAME chains).
+    private static func skipDNSName(_ resp: [UInt8], length n: Int, start: Int) -> Int? {
+        var pos = start
+        var steps = 0
+        while pos < n {
+            steps += 1
+            if steps > 128 { return nil }
+            let len = resp[pos]
+            if len == 0 {
+                return pos + 1
+            }
+            if (len & 0xC0) == 0xC0 {
+                guard pos + 2 <= n else { return nil }
+                return pos + 2
+            }
+            if (len & 0xC0) != 0 {
+                return nil
+            }
+            pos += Int(len) + 1
+        }
+        return nil
+    }
+
+    /// Parses the first IPv4 A record from an RFC 1035 DNS UDP response, validating txid, QR=1, RCODE=0,
+    /// and properly handling compressed/hybrid names.
+    static func parseDNSARecord(from resp: [UInt8], length n: Int, expectedTxID: UInt16) -> String? {
+        guard n >= 12, n <= resp.count else { return nil }
+        let respTxID = (UInt16(resp[0]) << 8) | UInt16(resp[1])
+        guard respTxID == expectedTxID else { return nil }
+        let isResponse = (resp[2] & 0x80) != 0
+        let rcode = resp[3] & 0x0F
+        guard isResponse, rcode == 0 else { return nil }
+
+        let qdCount = (Int(resp[4]) << 8) | Int(resp[5])
+        let anCount = (Int(resp[6]) << 8) | Int(resp[7])
+        guard anCount > 0 else { return nil }
+
+        var pos = 12
+        for _ in 0..<qdCount {
+            guard let next = skipDNSName(resp, length: n, start: pos), next + 4 <= n else { return nil }
+            pos = next + 4 // QTYPE + QCLASS
+        }
+
+        for _ in 0..<anCount {
+            guard let afterName = skipDNSName(resp, length: n, start: pos), afterName + 10 <= n else { break }
+            pos = afterName
+            let rtype = (Int(resp[pos]) << 8) | Int(resp[pos + 1])
+            let rdlen = (Int(resp[pos + 8]) << 8) | Int(resp[pos + 9])
+            pos += 10
+            guard pos + rdlen <= n else { break }
+            if rtype == 1 && rdlen == 4 {
+                return "\(resp[pos]).\(resp[pos + 1]).\(resp[pos + 2]).\(resp[pos + 3])"
+            }
+            pos += rdlen
+        }
+        return nil
+    }
+
     private static func queryDNSServer(_ serverIP: String, host: String) -> String? {
         var packet = Data()
         let txid = UInt16.random(in: 1...65534)
@@ -287,40 +365,18 @@ enum QwenDirectPassthrough {
         }
         guard sent == packet.count else { return nil }
 
-        var resp = [UInt8](repeating: 0, count: 512)
-        let n = recv(fd, &resp, resp.count, 0)
-        guard n >= 12 else { return nil }
-        let anCount = (Int(resp[6]) << 8) | Int(resp[7])
-        guard anCount > 0 else { return nil }
-
-        var pos = 12
-        // Skip question section
-        while pos < n && resp[pos] != 0 {
-            if (resp[pos] & 0xC0) == 0xC0 { pos += 2; break }
-            pos += Int(resp[pos]) + 1
-        }
-        if pos < n && resp[pos] == 0 { pos += 1 }
-        pos += 4 // QTYPE + QCLASS
-
-        for _ in 0..<anCount {
-            guard pos + 12 <= n else { break }
-            if (resp[pos] & 0xC0) == 0xC0 {
-                pos += 2
-            } else {
-                while pos < n && resp[pos] != 0 { pos += Int(resp[pos]) + 1 }
-                pos += 1
+        var resp = [UInt8](repeating: 0, count: 1024)
+        var fromAddr = sockaddr_in()
+        var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let n = withUnsafeMutablePointer(to: &fromAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                recvfrom(fd, &resp, resp.count, 0, sa, &fromLen)
             }
-            guard pos + 10 <= n else { break }
-            let rtype = (Int(resp[pos]) << 8) | Int(resp[pos + 1])
-            let rdlen = (Int(resp[pos + 8]) << 8) | Int(resp[pos + 9])
-            pos += 10
-            guard pos + rdlen <= n else { break }
-            if rtype == 1 && rdlen == 4 {
-                return "\(resp[pos]).\(resp[pos + 1]).\(resp[pos + 2]).\(resp[pos + 3])"
-            }
-            pos += rdlen
         }
-        return nil
+        guard n >= 12,
+              fromAddr.sin_addr.s_addr == addr.sin_addr.s_addr,
+              fromAddr.sin_port == addr.sin_port else { return nil }
+        return parseDNSARecord(from: resp, length: n, expectedTxID: txid)
     }
 
     /// Serializes an incoming HTTP/1.1 request for transparent upstream relay without duplicating
@@ -393,6 +449,8 @@ enum QwenDirectPassthrough {
         return out
     }
 
+    private static let maxPassthroughResponseBytes = 16 * 1024 * 1024
+
     private static func exchangeRawTLS(ip: String, host: String, wireReq: Data, timeout: TimeInterval) -> Data {
         let tlsOpts = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tlsOpts.securityProtocolOptions, host)
@@ -402,12 +460,16 @@ enum QwenDirectPassthrough {
         let sem = DispatchSemaphore(value: 0)
         var rawResp = Data()
         var finished = false
+        var completedCleanly = false
         let stateLock = NSLock()
 
-        func finish() {
+        func finish(clean: Bool) {
             stateLock.lock()
             let was = finished
-            finished = true
+            if !was {
+                finished = true
+                completedCleanly = clean
+            }
             stateLock.unlock()
             if !was {
                 conn.cancel()
@@ -417,13 +479,22 @@ enum QwenDirectPassthrough {
 
         func readLoop() {
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
-                if let data, !data.isEmpty {
-                    stateLock.lock()
-                    rawResp.append(data)
-                    stateLock.unlock()
+                var overflow = false
+                stateLock.lock()
+                if !finished, let data, !data.isEmpty {
+                    if rawResp.count + data.count > maxPassthroughResponseBytes {
+                        overflow = true
+                    } else {
+                        rawResp.append(data)
+                    }
                 }
-                if isComplete || err != nil {
-                    finish()
+                stateLock.unlock()
+                if overflow {
+                    finish(clean: false)
+                } else if isComplete {
+                    finish(clean: err == nil)
+                } else if err != nil {
+                    finish(clean: false)
                 } else {
                     readLoop()
                 }
@@ -434,18 +505,22 @@ enum QwenDirectPassthrough {
             switch state {
             case .ready:
                 conn.send(content: wireReq, completion: .contentProcessed { err in
-                    if err != nil { finish() } else { readLoop() }
+                    if err != nil { finish(clean: false) } else { readLoop() }
                 })
             case .failed, .cancelled:
-                finish()
+                finish(clean: false)
             default:
                 break
             }
         }
         conn.start(queue: q)
-        _ = sem.wait(timeout: .now() + timeout)
-        finish()
-        return rawResp
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            finish(clean: false)
+        }
+        stateLock.lock()
+        let result = completedCleanly ? rawResp : Data()
+        stateLock.unlock()
+        return result
     }
 
     /// Relays an unhandled HTTP/1.1 request to the real upstream TLS host (resolved bypassing `/etc/hosts`)
@@ -458,12 +533,18 @@ enum QwenDirectPassthrough {
         }
 
         let wireReq = buildUpstreamRequest(request, host: host)
-        // If local DNS returned a Clash Fake-IP (198.18.0.0/15) while TUN is off, fail fast and retry via public DNS.
+        // If local DNS returned a Clash Fake-IP (198.18.0.0/15) while TUN is off, fail fast, retry via public DNS,
+        // and replace the dead Fake-IP cache entry so subsequent OAuth assets don't stall 8s each.
         var rawResp = exchangeRawTLS(ip: ip, host: host, wireReq: wireReq, timeout: isFakeIP(ip) ? min(timeout, 8) : timeout)
         if rawResp.isEmpty && isFakeIP(ip),
            let directIP = resolveIPv4BypassingHosts(host, skipFakeIP: true),
            directIP != ip {
             rawResp = exchangeRawTLS(ip: directIP, host: host, wireReq: wireReq, timeout: timeout)
+            if !rawResp.isEmpty {
+                dnsCacheLock.lock()
+                dnsCache[host] = (directIP, Date().timeIntervalSince1970 + 180)
+                dnsCacheLock.unlock()
+            }
         }
         if rawResp.isEmpty {
             return QwenHTTPResponse.plain("Upstream passthrough returned empty response", statusCode: 502, reason: "Bad Gateway").serialize()
@@ -533,10 +614,12 @@ enum QwenLocalOAuth {
         return "\(base64URLEncode(headerData)).\(base64URLEncode(payloadData)).\(base64URLEncode(Data(sigBytes)))"
     }
 
-    static func makeTokenResponse(label: String, now: TimeInterval = Date().timeIntervalSince1970) -> [String: Any] {
+    static func makeTokenResponse(label: String, clientID: String? = nil, now: TimeInterval = Date().timeIntervalSince1970) -> [String: Any] {
         let iat = Int(now)
         let ttl = 2_592_000 // 30 days (auto-refreshes locally forever)
         let exp = iat + ttl
+        let audience = (clientID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "yabuli-xf32fdm9485"
         let accessToken = makeJWT(payload: [
             "sub": QwenBridgeConstants.oauthLocalAccountID,
             "iss": QwenBridgeConstants.oauthLocalAccountID,
@@ -546,7 +629,7 @@ enum QwenLocalOAuth {
         let idToken = makeJWT(payload: [
             "sub": QwenBridgeConstants.oauthLocalAccountID,
             "iss": "https://\(QwenBridgeConstants.oauthHost)/gateway",
-            "aud": "yabuli-xf32fdm9485",
+            "aud": audience,
             "name": label,
             "iat": iat,
             "exp": exp,
@@ -794,6 +877,7 @@ final class QwenBridgeOrchestrator {
     let localOAuth: QwenLocalOAuthStore
     private let chatExecutor: ChatExecutor
     private let streamingChatExecutor: StreamingChatExecutor?
+    private let usesDefaultStreamingExec: Bool
     private let imageExecutor: ImageExecutor
     private let passthroughExecutor: PassthroughExecutor
 
@@ -821,6 +905,7 @@ final class QwenBridgeOrchestrator {
         }
         if let streamingChatExecutor {
             self.streamingChatExecutor = streamingChatExecutor
+            self.usesDefaultStreamingExec = false
         } else if usesDefaultChat {
             self.streamingChatExecutor = { cfg, sys, msgs, imgTool, webSearch, onDelta in
                 try QwenBridgeLLMClient.callChatStreaming(
@@ -832,9 +917,11 @@ final class QwenBridgeOrchestrator {
                     onTextDelta: onDelta
                 )
             }
+            self.usesDefaultStreamingExec = true
         } else {
             // Custom non-streaming chatExecutor injected in unit tests -> keep deterministic batch path
             self.streamingChatExecutor = nil
+            self.usesDefaultStreamingExec = false
         }
         self.imageExecutor = imageExecutor
         self.passthroughExecutor = passthroughExecutor
@@ -850,6 +937,59 @@ final class QwenBridgeOrchestrator {
         configLock.lock()
         defer { configLock.unlock() }
         return config
+    }
+
+    /// Blocks browser `no-cors` / cross-origin CSRF POST requests against localhost:443 API endpoints.
+    static func isForbiddenBrowserOriginRequest(_ req: QwenHTTPRequest, requireJSON: Bool) -> Bool {
+        if let origin = req.headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines), !origin.isEmpty {
+            return true
+        }
+        if let secFetch = req.headers["sec-fetch-site"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !secFetch.isEmpty, secFetch != "none" {
+            return true
+        }
+        if requireJSON, let rawCT = req.headers["content-type"]?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCT.isEmpty {
+            let ct = rawCT.lowercased()
+            if !ct.contains("application/json") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Deduplicates overlapping history if macOS sends full multi-turn `input[]` alongside session memory.
+    static func mergeSessionMessages(prior: [QwenMessage], incoming: [QwenMessage]) -> [QwenMessage] {
+        guard !prior.isEmpty else { return incoming }
+        guard !incoming.isEmpty else { return prior }
+        let maxOverlap = min(prior.count, incoming.count)
+        for overlap in stride(from: maxOverlap, through: 1, by: -1) {
+            if Array(prior.suffix(overlap)) == Array(incoming.prefix(overlap)) {
+                return prior + Array(incoming.dropFirst(overlap))
+            }
+        }
+        return prior + incoming
+    }
+
+    private func localDisabledFeatureSSE(_ feature: QwenFeatureKind, parsed: QwenParsedRequest?, continueURL: String) -> Data {
+        let name: String
+        switch feature {
+        case .chat: name = "Siri 对话与追问"
+        case .compose: name = "写作工具「撰写」"
+        case .vision: name = "视觉智能识图"
+        }
+        let msg = "你在 Mac解锁助手中关闭了「\(name)」（当前使用免手机号本地授权，未向阿里千问转发任何数据）。如需使用，请在 Mac解锁助手 → Siri 使用任何模型中重新勾选。"
+        let sessionID = parsed?.sessionID ?? QwenProtocol.newSessionID()
+        let resumed = parsed?.sessionID != nil
+        if let parsed {
+            return errorSSE(msg, parsed: parsed, sessionID: sessionID, resumed: resumed, continueURL: continueURL).serialize()
+        }
+        return QwenHTTPResponse.sse(QwenProtocol.buildSiriTextSSE(
+            answer: msg,
+            summary: "功能已关闭",
+            continueURL: continueURL,
+            sessionID: sessionID,
+            resumed: resumed
+        )).serialize()
     }
 
     func handle(_ req: QwenHTTPRequest) -> Data {
@@ -883,19 +1023,32 @@ final class QwenBridgeOrchestrator {
 
         // 3. Siri / Writing Tools / Visual Intelligence (`/v1/sessions/responses` or `/v1/sessions/<id>/responses`)
         if host == QwenBridgeConstants.siriHost && method == "POST" && QwenProtocol.isResponsesEndpoint(path: req.path) {
+            if Self.isForbiddenBrowserOriginRequest(req, requireJSON: true) {
+                return QwenHTTPResponse.plain("Forbidden cross-origin or non-JSON request", statusCode: 403, reason: "Forbidden").serialize()
+            }
+            let isLocalAuth = QwenLocalOAuth.isLocalToken(req.headers["authorization"])
             guard let parsed = QwenProtocol.parseRequest(path: req.path, userAgent: req.headers["user-agent"], bodyData: req.body) else {
+                if isLocalAuth {
+                    return QwenHTTPResponse.plain("Invalid local bridge request", statusCode: 400, reason: "Bad Request").serialize()
+                }
                 return passthroughExecutor(req)
             }
             switch parsed.feature {
-            case .chat where !cfg.enableChat: return passthroughExecutor(req)
-            case .compose where !cfg.enableCompose: return passthroughExecutor(req)
-            case .vision where !cfg.enableVision: return passthroughExecutor(req)
+            case .chat where !cfg.enableChat:
+                return isLocalAuth ? localDisabledFeatureSSE(.chat, parsed: parsed, continueURL: cfg.provider.continueSiteURL) : passthroughExecutor(req)
+            case .compose where !cfg.enableCompose:
+                return isLocalAuth ? localDisabledFeatureSSE(.compose, parsed: parsed, continueURL: cfg.provider.continueSiteURL) : passthroughExecutor(req)
+            case .vision where !cfg.enableVision:
+                return isLocalAuth ? localDisabledFeatureSSE(.vision, parsed: parsed, continueURL: cfg.provider.continueSiteURL) : passthroughExecutor(req)
             default: break
             }
             return handleAIRequest(parsed, config: cfg).serialize()
         }
 
         // 4. Everything else (OAuth login, token refresh, real Qwen OSS images, etc.) -> transparent passthrough
+        if host == QwenBridgeConstants.siriHost && QwenLocalOAuth.isLocalToken(req.headers["authorization"]) {
+            return QwenHTTPResponse.plain("Not Found (local OAuth never forwards to upstream Qwen)", statusCode: 404, reason: "Not Found").serialize()
+        }
         return passthroughExecutor(req)
     }
 
@@ -966,8 +1119,12 @@ final class QwenBridgeOrchestrator {
 
         // (e) Local OAuth token exchange & infinite local refresh (`/gateway/oauth2/token`)
         if method == "POST" && cleanPath == QwenBridgeConstants.oauthTokenPath {
+            if Self.isForbiddenBrowserOriginRequest(req, requireJSON: false) {
+                return QwenHTTPResponse.plain("Forbidden cross-origin token request", statusCode: 403, reason: "Forbidden").serialize()
+            }
             let params = QwenLocalOAuth.parseFormOrJSON(req.body)
             let grantType = params["grant_type"] ?? ""
+            let clientID = params["client_id"]
             if grantType == "authorization_code",
                let code = params["code"],
                code.hasPrefix(QwenBridgeConstants.oauthLocalCodePrefix) {
@@ -978,18 +1135,21 @@ final class QwenBridgeOrchestrator {
                         reason: "Bad Request"
                     ).serialize()
                 }
-                return QwenHTTPResponse.json(QwenLocalOAuth.makeTokenResponse(label: modelLabel)).serialize()
+                return QwenHTTPResponse.json(QwenLocalOAuth.makeTokenResponse(label: modelLabel, clientID: clientID)).serialize()
             }
             if grantType == "refresh_token",
                let rt = params["refresh_token"],
                QwenLocalOAuth.isLocalToken(rt) {
-                return QwenHTTPResponse.json(QwenLocalOAuth.makeTokenResponse(label: modelLabel)).serialize()
+                return QwenHTTPResponse.json(QwenLocalOAuth.makeTokenResponse(label: modelLabel, clientID: clientID)).serialize()
             }
             return nil
         }
 
         // (f) Local OAuth sign-out revoke (`/gateway/oauth2/revoke`)
         if method == "POST" && cleanPath == QwenBridgeConstants.oauthRevokePath {
+            if Self.isForbiddenBrowserOriginRequest(req, requireJSON: false) {
+                return QwenHTTPResponse.plain("Forbidden cross-origin revoke request", statusCode: 403, reason: "Forbidden").serialize()
+            }
             let params = QwenLocalOAuth.parseFormOrJSON(req.body)
             if let token = params["token"], QwenLocalOAuth.isLocalToken(token) {
                 let hint = params["token_type_hint"]
@@ -1008,7 +1168,7 @@ final class QwenBridgeOrchestrator {
 
     /// Streams Siri Chat & Visual Intelligence SSE deltas in real time to `writeChunk` as upstream tokens arrive,
     /// falling back seamlessly to batch responses for Compose, image generation tool calls, and non-SSE upstreams.
-    func handleStreaming(_ req: QwenHTTPRequest, writeChunk: @escaping (Data) -> Void) {
+    func handleStreaming(_ req: QwenHTTPRequest, cancellation: QwenStreamCancellation? = nil, writeChunk: @escaping (Data) -> Void) {
         guard let streamExec = streamingChatExecutor else {
             writeChunk(handle(req))
             return
@@ -1018,17 +1178,27 @@ final class QwenBridgeOrchestrator {
         let method = req.method.uppercased()
         guard host == QwenBridgeConstants.siriHost,
               method == "POST",
-              QwenProtocol.isResponsesEndpoint(path: req.path),
-              let parsed = QwenProtocol.parseRequest(path: req.path, userAgent: req.headers["user-agent"], bodyData: req.body),
+              QwenProtocol.isResponsesEndpoint(path: req.path) else {
+            writeChunk(handle(req))
+            return
+        }
+        if Self.isForbiddenBrowserOriginRequest(req, requireJSON: true) {
+            writeChunk(QwenHTTPResponse.plain("Forbidden cross-origin or non-JSON request", statusCode: 403, reason: "Forbidden").serialize())
+            return
+        }
+        let isLocalAuth = QwenLocalOAuth.isLocalToken(req.headers["authorization"])
+        guard let parsed = QwenProtocol.parseRequest(path: req.path, userAgent: req.headers["user-agent"], bodyData: req.body),
               (parsed.feature == .chat || parsed.feature == .vision) else {
             writeChunk(handle(req))
             return
         }
         switch parsed.feature {
         case .chat where !cfg.enableChat:
-            writeChunk(passthroughExecutor(req)); return
+            writeChunk(isLocalAuth ? localDisabledFeatureSSE(.chat, parsed: parsed, continueURL: cfg.provider.continueSiteURL) : passthroughExecutor(req))
+            return
         case .vision where !cfg.enableVision:
-            writeChunk(passthroughExecutor(req)); return
+            writeChunk(isLocalAuth ? localDisabledFeatureSSE(.vision, parsed: parsed, continueURL: cfg.provider.continueSiteURL) : passthroughExecutor(req))
+            return
         default: break
         }
         if cfg.normalizedBaseURL().isEmpty || cfg.effectiveModel.isEmpty {
@@ -1039,7 +1209,7 @@ final class QwenBridgeOrchestrator {
         let resumed = parsed.sessionID != nil
         let sessionID = parsed.sessionID ?? QwenProtocol.newSessionID()
         let prior = parsed.sessionID.map { sessions.recall(sessionID: $0) } ?? []
-        let fullMessages = prior + parsed.messages
+        let fullMessages = Self.mergeSessionMessages(prior: prior, incoming: parsed.messages)
         let continueURL = cfg.provider.continueSiteURL
         let modelID = (parsed.feature == .vision) ? QwenBridgeConstants.siriVisionModelID : QwenBridgeConstants.siriModelID
         let canDraw = (parsed.feature == .chat) && (cfg.resolvedImageTarget() != nil)
@@ -1060,11 +1230,16 @@ final class QwenBridgeOrchestrator {
         )
         let streamLock = NSLock()
         var startedStreaming = false
+        var streamClosed = false
         var streamedText = ""
 
         let onDelta: (String) -> Void = { delta in
             guard !delta.isEmpty else { return }
             streamLock.lock()
+            guard !streamClosed, cancellation?.isCancelled != true else {
+                streamLock.unlock()
+                return
+            }
             var frameBytes = Data()
             if !startedStreaming {
                 startedStreaming = true
@@ -1079,6 +1254,17 @@ final class QwenBridgeOrchestrator {
 
         func executeStreamingWithVisionFallback() throws -> QwenLLMReply {
             do {
+                if let cancellation, usesDefaultStreamingExec {
+                    return try QwenBridgeLLMClient.callChatStreaming(
+                        config: cfg,
+                        systemPrompt: system,
+                        messages: fullMessages,
+                        allowImageTool: canDraw,
+                        allowWebSearch: cfg.enableWebSearch,
+                        cancellation: cancellation,
+                        onTextDelta: onDelta
+                    )
+                }
                 return try streamExec(cfg, system, fullMessages, canDraw, cfg.enableWebSearch, onDelta)
             } catch let err as QwenUpstreamError where err.isImageRejected {
                 streamLock.lock()
@@ -1086,6 +1272,17 @@ final class QwenBridgeOrchestrator {
                 streamLock.unlock()
                 if alreadyStarted { throw err }
                 let stripped = QwenProtocol.stripImages(from: fullMessages)
+                if let cancellation, usesDefaultStreamingExec {
+                    return try QwenBridgeLLMClient.callChatStreaming(
+                        config: cfg,
+                        systemPrompt: system,
+                        messages: stripped,
+                        allowImageTool: canDraw,
+                        allowWebSearch: cfg.enableWebSearch,
+                        cancellation: cancellation,
+                        onTextDelta: onDelta
+                    )
+                }
                 return try streamExec(cfg, system, stripped, canDraw, cfg.enableWebSearch, onDelta)
             }
         }
@@ -1093,9 +1290,12 @@ final class QwenBridgeOrchestrator {
         do {
             let reply = try executeStreamingWithVisionFallback()
             streamLock.lock()
+            streamClosed = true
             let didStream = startedStreaming
             let capturedStreamed = streamedText
             streamLock.unlock()
+
+            if cancellation?.isCancelled == true { return }
 
             if didStream {
                 let finalMemoryText = capturedStreamed.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1103,8 +1303,6 @@ final class QwenBridgeOrchestrator {
                     ? QwenProtocol.deriveVisionSummary(from: finalMemoryText)
                     : QwenProtocol.deriveSummary(from: fullMessages)
                 if canDraw, let drawCall = reply.toolCalls.first(where: { $0.name == "generate_image" }) {
-                    // Models often emit a short preamble before calling generate_image; keep the already-streamed
-                    // text item and append the generated-image items to the same response instead of dropping the call.
                     do {
                         let prepared = try generateImageForToolCall(
                             drawCall,
@@ -1126,6 +1324,7 @@ final class QwenBridgeOrchestrator {
                             sessionID: sessionID,
                             messages: fullMessages + [QwenMessage(role: "assistant", parts: [.text(memoryText), .imageRef(id: prepared.stored.id, mime: prepared.stored.mime)])]
                         )
+                        streamLock.lock()
                         let tail = sseStream.closingFramesWithAppendedImage(
                             trailingMembers: QwenProtocol.siriTextTrailingMembers(summary: summary),
                             citations: reply.citations,
@@ -1136,11 +1335,14 @@ final class QwenBridgeOrchestrator {
                             caption: appendedCaption,
                             summary: summary
                         )
+                        streamLock.unlock()
                         writeChunk(Data(tail.utf8))
                         return
                     } catch {
+                        streamLock.lock()
                         let suffix = sseStream.deltaFrame(forTextChunk: "\n\n画图失败：\(error.localizedDescription)")
                             + sseStream.closingFrames(trailingMembers: QwenProtocol.siriTextTrailingMembers(summary: "画图失败"), citations: reply.citations)
+                        streamLock.unlock()
                         writeChunk(Data(suffix.utf8))
                         return
                     }
@@ -1148,10 +1350,12 @@ final class QwenBridgeOrchestrator {
                 if !finalMemoryText.isEmpty {
                     sessions.remember(sessionID: sessionID, messages: fullMessages + [QwenMessage(role: "assistant", parts: [.text(finalMemoryText)])])
                 }
+                streamLock.lock()
                 let tail = sseStream.closingFrames(
                     trailingMembers: QwenProtocol.siriTextTrailingMembers(summary: summary),
                     citations: reply.citations
                 )
+                streamLock.unlock()
                 writeChunk(Data(tail.utf8))
                 return
             }
@@ -1190,12 +1394,16 @@ final class QwenBridgeOrchestrator {
             writeChunk(QwenHTTPResponse.sse(sse).serialize())
         } catch {
             streamLock.lock()
+            streamClosed = true
             let didStream = startedStreaming
+            let suffixIfStreamed: String? = didStream
+                ? (sseStream.deltaFrame(forTextChunk: "\n\n（中断：\(error.localizedDescription)）")
+                    + sseStream.closingFrames(trailingMembers: QwenProtocol.siriTextTrailingMembers(summary: "提示"), citations: []))
+                : nil
             streamLock.unlock()
+            if cancellation?.isCancelled == true { return }
             let msg = "大模型调用失败（\(cfg.provider.shortLabel) · \(cfg.effectiveModel)）：\n\(error.localizedDescription)"
-            if didStream {
-                let suffix = sseStream.deltaFrame(forTextChunk: "\n\n（中断：\(error.localizedDescription)）")
-                    + sseStream.closingFrames(trailingMembers: QwenProtocol.siriTextTrailingMembers(summary: "提示"), citations: [])
+            if let suffix = suffixIfStreamed {
                 writeChunk(Data(suffix.utf8))
             } else {
                 writeChunk(errorSSE(msg, parsed: parsed, sessionID: sessionID, resumed: resumed, continueURL: continueURL).serialize())
@@ -1207,7 +1415,7 @@ final class QwenBridgeOrchestrator {
         let resumed = parsed.sessionID != nil
         let sessionID = parsed.sessionID ?? QwenProtocol.newSessionID()
         let prior = parsed.sessionID.map { sessions.recall(sessionID: $0) } ?? []
-        let fullMessages = prior + parsed.messages
+        let fullMessages = Self.mergeSessionMessages(prior: prior, incoming: parsed.messages)
         let continueURL = cfg.provider.continueSiteURL
 
         // Validate key / URL / model cleanly inside SSE so Siri gives actionable guidance.
@@ -1434,7 +1642,10 @@ final class QwenBridgeOrchestrator {
 final class QwenBridgeTLSServer {
     private let identity: SecIdentity
     private let orchestrator: QwenBridgeOrchestrator
-    private let queue = DispatchQueue(label: "MacOverseas.QwenBridge.TLS", attributes: .concurrent)
+    private let ioQueue = DispatchQueue(label: "MacOverseas.QwenBridge.TLS.IO")
+    private let workQueue = DispatchQueue(label: "MacOverseas.QwenBridge.TLS.Work", attributes: .concurrent)
+    private let workLimiter = DispatchSemaphore(value: 16)
+    private let requestReadTimeoutSeconds: TimeInterval = 15
     private var listeners: [NWListener] = []
     private(set) var boundPort: UInt16 = 0
 
@@ -1445,12 +1656,15 @@ final class QwenBridgeTLSServer {
 
     func start(port: UInt16, bindIPv6: Bool = false) throws {
         let v4 = try makeListener(host: "127.0.0.1", port: port)
-        listeners.append(v4)
         boundPort = try startListenerAndWaitReady(v4)
+        listeners.append(v4)
         if bindIPv6 && boundPort > 0 {
-            if let v6 = try? makeListener(host: "::1", port: boundPort) {
-                _ = try? startListenerAndWaitReady(v6)
+            do {
+                let v6 = try makeListener(host: "::1", port: boundPort)
+                _ = try startListenerAndWaitReady(v6)
                 listeners.append(v6)
+            } catch {
+                fputs("[QwenBridge] IPv6 [::1]:\(boundPort) bind skipped: \(error.localizedDescription)\n", stderr)
             }
         }
     }
@@ -1505,7 +1719,7 @@ final class QwenBridgeTLSServer {
                 lock.unlock()
             }
         }
-        listener.start(queue: queue)
+        listener.start(queue: ioQueue)
         if sem.wait(timeout: .now() + 5) == .timedOut {
             listener.cancel()
             throw QwenBridgeCertError.commandFailed("TLS listener timed out starting")
@@ -1518,29 +1732,76 @@ final class QwenBridgeTLSServer {
     }
 
     private func handleConnection(_ conn: NWConnection) {
-        conn.start(queue: queue)
+        let cancellation = QwenStreamCancellation()
+        let readTimer = DispatchSource.makeTimerSource(queue: ioQueue)
+        var timerActive = true
+        func stopReadTimer() {
+            if timerActive {
+                timerActive = false
+                readTimer.cancel()
+            }
+        }
+        readTimer.schedule(deadline: .now() + requestReadTimeoutSeconds)
+        readTimer.setEventHandler {
+            timerActive = false
+            cancellation.cancel()
+            conn.cancel()
+        }
+        readTimer.resume()
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .failed, .cancelled:
+                stopReadTimer()
+                cancellation.cancel()
+            default:
+                break
+            }
+        }
+        conn.start(queue: ioQueue)
         var buffer = Data()
 
         func readMore() {
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
-                guard let self else { conn.cancel(); return }
+                guard let self else {
+                    stopReadTimer()
+                    cancellation.cancel()
+                    conn.cancel()
+                    return
+                }
                 if let data, !data.isEmpty {
                     buffer.append(data)
                 }
                 switch QwenHTTPParser.tryParse(buffer) {
                 case .complete(let request):
-                    self.queue.async {
+                    stopReadTimer()
+                    self.workQueue.async {
+                        self.workLimiter.wait()
+                        defer { self.workLimiter.signal() }
+                        if cancellation.isCancelled { return }
                         let sendGroup = DispatchGroup()
                         let sendQueue = DispatchQueue(label: "MacOverseas.QwenBridge.TLS.Send")
-                        self.orchestrator.handleStreaming(request) { chunk in
+                        let sendLock = NSLock()
+                        var sendClosed = false
+                        self.orchestrator.handleStreaming(request, cancellation: cancellation) { chunk in
                             guard !chunk.isEmpty else { return }
+                            sendLock.lock()
+                            guard !sendClosed, !cancellation.isCancelled else {
+                                sendLock.unlock()
+                                return
+                            }
                             sendGroup.enter()
+                            sendLock.unlock()
                             sendQueue.async {
-                                conn.send(content: chunk, completion: .contentProcessed { _ in
+                                conn.send(content: chunk, completion: .contentProcessed { sendErr in
+                                    if sendErr != nil { cancellation.cancel() }
                                     sendGroup.leave()
                                 })
                             }
                         }
+                        sendLock.lock()
+                        sendClosed = true
+                        sendLock.unlock()
                         sendGroup.notify(queue: sendQueue) {
                             conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                                 conn.cancel()
@@ -1548,12 +1809,15 @@ final class QwenBridgeTLSServer {
                         }
                     }
                 case .invalid(let msg):
+                    stopReadTimer()
                     let bad = QwenHTTPResponse.plain(msg, statusCode: 400, reason: "Bad Request").serialize()
                     conn.send(content: bad, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                         conn.cancel()
                     })
                 case .incomplete:
                     if isComplete || err != nil {
+                        stopReadTimer()
+                        cancellation.cancel()
                         conn.cancel()
                     } else {
                         readMore()

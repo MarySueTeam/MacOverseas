@@ -579,7 +579,7 @@ enum AIHandoffPayloadBuilder {
         raw.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? ""
     }
 
-    /// Saves the full sanitized prompt locally (0600) so local AI agents can read the complete text
+    /// Saves the full sanitized prompt locally (0600, atomic POSIX creation) so local AI agents can read the complete text
     /// even when a batch prompt exceeds safe OS deep-link URL length.
     @discardableResult
     static func writePromptCache(_ fullPrompt: String) -> String? {
@@ -587,13 +587,50 @@ enum AIHandoffPayloadBuilder {
         let fm = FileManager.default
         do {
             try fm.createDirectory(atPath: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            _ = chmod(base, 0o700)
             let filePath = (base as NSString).appendingPathComponent("ai-handoff-latest.md")
-            try fullPrompt.write(toFile: filePath, atomically: true, encoding: .utf8)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: filePath)
+            let tmpPath = (base as NSString).appendingPathComponent(".ai-handoff-\(UUID().uuidString).tmp")
+            let data = Data(fullPrompt.utf8)
+            let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { return nil }
+            var ok = false
+            data.withUnsafeBytes { rawBuf in
+                guard let basePtr = rawBuf.baseAddress else { ok = true; return }
+                var written = 0
+                while written < rawBuf.count {
+                    let n = Darwin.write(fd, basePtr.advanced(by: written), rawBuf.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return
+                    }
+                    written += n
+                }
+                ok = true
+            }
+            _ = fchmod(fd, 0o600)
+            _ = fsync(fd)
+            _ = close(fd)
+            guard ok, rename(tmpPath, filePath) == 0 else {
+                _ = unlink(tmpPath)
+                return nil
+            }
+            _ = chmod(filePath, 0o600)
             return filePath
         } catch {
             return nil
         }
+    }
+
+    /// Replaces the user's expanded `/Users/<username>` prefix with `~` before embedding local cache paths
+    /// in AI handoff deep links, preventing local macOS username disclosure to cloud backends.
+    static func redactedDisplayPath(_ rawPath: String) -> String {
+        let home = NSHomeDirectory()
+        if rawPath == home { return "~" }
+        let prefix = home.hasSuffix("/") ? home : (home + "/")
+        if rawPath.hasPrefix(prefix) {
+            return "~/" + rawPath.dropFirst(prefix.count)
+        }
+        return rawPath
     }
 
     static func buildLaunchURL(
@@ -617,7 +654,8 @@ enum AIHandoffPayloadBuilder {
         //   (plus clipboard backup).
         // - Cloud / web chats receive the compact self-contained prompt trimmed strictly to fit the URL budget.
         let fallbackText: String
-        if target.canReadLocalFile, let path = cachedPromptPath, !path.isEmpty {
+        if target.canReadLocalFile, let rawPath = cachedPromptPath, !rawPath.isEmpty {
+            let path = redactedDisplayPath(rawPath)
             fallbackText = L(
                 """
                 请帮我在这台 Mac 上完成「Mac解锁助手」检测出的全部待办。完整脱敏体检报告与规则清单已保存在：

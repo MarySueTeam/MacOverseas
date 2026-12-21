@@ -1415,14 +1415,40 @@ import QuartzCore
         }
         click("关闭")
 
-        // Verify QwenBridgeClientKeyStore (0600 local persistence), modal key auto-prefill, imageMode/checkbox sync, helper outdated banner & tile tooltip
+        // Verify QwenBridgeClientKeyStore (0600 local persistence + strict custom relay URL isolation), modal key auto-prefill, imageMode/checkbox sync, helper outdated banner & tile tooltip
         QwenBridgeClientKeyStore.save(apiKey: "sk-saved-openai", provider: .openai, baseURL: "https://api.openai.com/v1")
         QwenBridgeClientKeyStore.save(apiKey: "sk-saved-relay", provider: .custom, baseURL: "https://relay.example.test/v1")
         precondition(QwenBridgeClientKeyStore.load(provider: .openai, baseURL: "https://api.openai.com/v1") == "sk-saved-openai", "client key store must recall exact OpenAI key")
         precondition(QwenBridgeClientKeyStore.load(provider: .custom, baseURL: "https://relay.example.test/v1") == "sk-saved-relay", "client key store must recall exact custom relay key")
+        precondition(QwenBridgeClientKeyStore.load(provider: .custom, baseURL: "https://other-relay.example.test/v1") == nil, "custom relay key must NEVER leak across different relay URLs")
+        precondition(QwenBridgeClientKeyStore.load(provider: .custom, baseURL: "") == nil, "custom provider must NOT fall back to a generic shared key slot")
         let ksAttrs = try? FileManager.default.attributesOfItem(atPath: keyStoreTmp.path)
         let ksPerm = (ksAttrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
         precondition((ksPerm & 0o777) == 0o600, "client key store file must enforce 0600 permissions (got \(String(ksPerm, radix: 8)))")
+
+        // Verify AIHandoff tilde path redaction prevents leaking /Users/<username> in deep-link prompts
+        let expandedHandoffPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/MacOverseas/ai-handoff-latest.md")
+        precondition(AIHandoffPayloadBuilder.redactedDisplayPath(expandedHandoffPath) == "~/Library/Caches/MacOverseas/ai-handoff-latest.md", "AIHandoffPayloadBuilder must redact NSHomeDirectory() to ~")
+        let cursorTarget = ResolvedAITarget(
+            id: .cursor,
+            displayName: "Cursor",
+            shortLabel: "Cursor",
+            isDesktop: true,
+            appURL: URL(fileURLWithPath: "/Applications/Cursor.app"),
+            registeredSchemes: ["cursor"],
+            webBaseURL: nil,
+            supportsAutoPrefill: true,
+            canReadLocalFile: true,
+            symbolName: "sparkles"
+        )
+        let hugeRedactedPrompt = String(repeating: "中文长诊断内容", count: 1500)
+        let launchURL = AIHandoffPayloadBuilder.buildLaunchURL(for: cursorTarget, fullPrompt: hugeRedactedPrompt, compactPrompt: "compact", cachedPromptPath: expandedHandoffPath)
+        let decodedURL = launchURL?.absoluteString.removingPercentEncoding ?? ""
+        precondition(decodedURL.contains("~/Library/Caches/MacOverseas/ai-handoff-latest.md") && !decodedURL.contains(NSHomeDirectory()), "AIHandoff deep link must use ~/ path and never leak NSHomeDirectory(): \(decodedURL.prefix(200))")
+
+        // Verify AppDelegate window delegate & GlassUI wantsUpdateLayer invariants
+        precondition(app.window.delegate === app, "AppDelegate must be assigned as window.delegate to prevent busy-close zombie app")
+        precondition(GlassSurfaceView().wantsUpdateLayer && GlassBadgePill(text: "OK", tint: .systemGreen).wantsUpdateLayer, "GlassSurfaceView and GlassBadgePill must set wantsUpdateLayer = true")
 
         let outdatedBridgeSnap = makeSnapshot(
             region: .chinaMainland(code: "CH/A"),

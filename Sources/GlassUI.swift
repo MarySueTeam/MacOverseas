@@ -189,6 +189,7 @@ final class GlassSurfaceView: NSView {
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
         layer?.cornerCurve = .continuous
+        updateLayer()
 
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         if #available(macOS 26.0, *), let glass = glassBackdrop as? NSGlassEffectView {
@@ -217,6 +218,8 @@ final class GlassSurfaceView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -253,6 +256,7 @@ final class GlassBadgePill: NSView {
         label.stringValue = text
         label.font = .systemFont(ofSize: fontSize, weight: .semibold)
         label.textColor = tint
+        label.alignment = .center
         label.lineBreakMode = .byTruncatingTail
         addSubview(label)
         NSLayoutConstraint.activate([
@@ -263,8 +267,11 @@ final class GlassBadgePill: NSView {
         ])
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateLayer()
         needsDisplay = true
     }
+
+    override var wantsUpdateLayer: Bool { true }
 
     required init?(coder: NSCoder) { fatalError() }
 

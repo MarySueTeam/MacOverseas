@@ -156,7 +156,7 @@ struct LaunchpadState {
             return snapshot.qwenBridgeHelperOutdated ? .bridgeNeedsUpgrade : .bridgeStopped
         }
         if snapshot.isEligibleForQwenBridgeUI { return .bridgeReady }
-        if !snapshot.isAppleSilicon || (!snapshot.supportsChinaAITrackOS && !snapshot.eligibility.isChinaAITrackActive) {
+        if !snapshot.isAppleSilicon || !snapshot.isOnQwenTrackOS {
             return .bridgeOSOnly
         }
         return .bridgeNotNeeded
@@ -349,12 +349,17 @@ struct LaunchpadState {
             )
 
         case "gpt.step0":
+            let onQwenOS = snapshot.isOnQwenTrackOS
             if !snapshot.eligibilityLockedFiles.isEmpty {
                 let hasSchg = snapshot.eligibilityLockedFiles.contains(where: \.isSystemImmutable)
                 return LaunchNextAction(
                     summary: hasSchg
-                        ? L("检测到资格文件带 schg 系统锁，无法脱离千问轨；先解锁并刷新资格。", ja: "資格ファイルの schg ロックにより Qwen 枠を解除できません。先にロック解除＆更新してください。", en: "Eligibility files have an schg system lock, keeping Siri on the Qwen track. Unlock and refresh eligibility first.")
-                        : L("检测到旧方案给 eligibility.plist 加过 uchg 只读锁，先一键解锁并刷新资格才能脱离千问轨。", ja: "旧方式の uchg ロックが残っているため Qwen 枠から抜けられません。ワンクリックでロック解除＆更新できます。", en: "A legacy uchg read-only lock on eligibility.plist prevents leaving the Qwen track. Unlock and refresh eligibility in one click."),
+                        ? (onQwenOS
+                            ? L("检测到资格文件带 schg 系统锁，无法脱离千问轨；先解锁并刷新资格。", ja: "資格ファイルの schg ロックにより Qwen 枠を解除できません。先にロック解除＆更新してください。", en: "Eligibility files have an schg system lock, keeping Siri on the Qwen track. Unlock and refresh eligibility first.")
+                            : L("检测到资格文件带 schg 系统锁，先解锁并刷新资格。", ja: "資格ファイルに schg ロックが残っています。先にロック解除＆更新してください。", en: "Eligibility files have an schg system lock. Unlock and refresh eligibility first."))
+                        : (onQwenOS
+                            ? L("检测到旧方案给 eligibility.plist 加过 uchg 只读锁，先一键解锁并刷新资格才能脱离千问轨。", ja: "旧方式の uchg ロックが残っているため Qwen 枠から抜けられません。ワンクリックでロック解除＆更新できます。", en: "A legacy uchg read-only lock on eligibility.plist prevents leaving the Qwen track. Unlock and refresh eligibility in one click.")
+                            : L("检测到旧方案给 eligibility.plist 加过 uchg 只读锁，先一键解锁并刷新资格。", ja: "旧方式の uchg ロックが eligibility.plist に残っています。ワンクリックでロック解除＆更新できます。", en: "A legacy uchg read-only lock remains on eligibility.plist. Unlock and refresh eligibility in one click.")),
                     buttonLabel: L("一键解锁旧锁并刷新资格", ja: "ロック解除して資格を更新", en: "Unlock & Refresh Eligibility"),
                     destination: .builtInRegionSpoofUnlockAndRefresh,
                     canRefreshPCC: false,
@@ -364,7 +369,9 @@ struct LaunchpadState {
             if snapshot.regionClass.isChinaMainland {
                 if snapshot.sip.kextSigningDisabled {
                     return LaunchNextAction(
-                        summary: L("国行 CH/A 在 27.3 默认锁死千问（仅换账号或挂代理切不掉）；恢复模式已放行，一键安装内置区码解锁并重启即可切回 ChatGPT。", ja: "中国本土版 CH/A は 27.3 で既定が Qwen に固定されます。リカバリ許可済みのため、内蔵地域コード解除を導入し再起動すると ChatGPT へ切り替わります。", en: "Mainland China (CH/A) Macs lock Siri to Qwen on 27.3 (changing account or proxy alone won't switch it). Recovery Mode is ready—install the built-in region unlock and restart to restore ChatGPT."),
+                        summary: onQwenOS
+                            ? L("国行 CH/A 在 27.3 默认锁死千问（仅换账号或挂代理切不掉）；恢复模式已放行，一键安装内置区码解锁并重启即可切回 ChatGPT。", ja: "中国本土版 CH/A は 27.3 で既定が Qwen に固定されます。リカバリ許可済みのため、内蔵地域コード解除を導入し再起動すると ChatGPT へ切り替わります。", en: "Mainland China (CH/A) Macs lock Siri to Qwen on 27.3 (changing account or proxy alone won't switch it). Recovery Mode is ready—install the built-in region unlock and restart to restore ChatGPT.")
+                            : L("恢复模式已放行，一键安装内置国行区码解锁并重启即可解锁 Apple 智能与 ChatGPT 扩展。", ja: "リカバリ設定は完了しています。内蔵の地域コード解除を導入して再起動すると ChatGPT 拡張を有効にできます。", en: "Recovery Mode is ready. Install the built-in region unlock and restart to enable Apple Intelligence and the ChatGPT extension."),
                         buttonLabel: L("一键安装国行区码解锁", ja: "地域コード解除をインストール", en: "Install Region Unlock"),
                         destination: .builtInRegionSpoofInstall,
                         canRefreshPCC: false,
@@ -372,7 +379,9 @@ struct LaunchpadState {
                     )
                 }
                 return LaunchNextAction(
-                    summary: L("国行 CH/A 在 27.3 默认锁死千问；先在恢复模式放行 1 次第三方扩展，回来一键安装区码解锁即可切回 ChatGPT。", ja: "中国本土版 CH/A は 27.3 で既定が Qwen に固定されます。リカバリで 1 回だけ拡張を許可し、再起動後に内蔵解除を導入すると ChatGPT へ戻せます。", en: "Mainland China (CH/A) Macs lock Siri to Qwen on 27.3. Allow third-party extensions once in Recovery Mode, then install the region unlock here to switch back to ChatGPT."),
+                    summary: onQwenOS
+                        ? L("国行 CH/A 在 27.3 默认锁死千问；先在恢复模式放行 1 次第三方扩展，回来一键安装区码解锁即可切回 ChatGPT。", ja: "中国本土版 CH/A は 27.3 で既定が Qwen に固定されます。リカバリで 1 回だけ拡張を許可し、再起動後に内蔵解除を導入すると ChatGPT へ戻せます。", en: "Mainland China (CH/A) Macs lock Siri to Qwen on 27.3. Allow third-party extensions once in Recovery Mode, then install the region unlock here to switch back to ChatGPT.")
+                        : L("国行 CH/A 需先解锁硬件区码；在恢复模式放行 1 次第三方扩展，回来一键安装即可启用 ChatGPT 扩展。", ja: "中国本土版 CH/A はハードウェア地域コード解除が必要です。リカバリで 1 回拡張を許可し、再起動後に内蔵解除を導入してください。", en: "Mainland China (CH/A) Macs require a region unlock. Allow third-party extensions once in Recovery Mode, then install the region unlock here."),
                     buttonLabel: L("查看 3 步恢复模式引导", ja: "リカバリ 3 ステップガイドを見る", en: "View 3-Step Recovery Guide"),
                     destination: .builtInRecoveryGuide,
                     canRefreshPCC: false,
@@ -381,7 +390,9 @@ struct LaunchpadState {
             }
             if snapshot.eligibility.effectiveAppStoreRegion == "CN" {
                 return LaunchNextAction(
-                    summary: L("当前「媒体与购买项目」为国区 CN，会命中千问轨；切外区 Apple ID 后重启 1 次即可（不影响主 iCloud，外版免关 SIP）。", ja: "「メディアと購入」が中国（CN）のため Qwen 枠になります。海外 Apple Account へ切り替えて再起動してください（メイン iCloud 維持・SIP 不要）。", en: "Media & Purchases is set to China (CN), which triggers the Qwen track. Switch to a non-China Apple Account and restart once (main iCloud unchanged, no SIP changes needed on overseas Macs)."),
+                    summary: onQwenOS
+                        ? L("当前「媒体与购买项目」为国区 CN，会命中千问轨；切外区 Apple ID 后重启 1 次即可（不影响主 iCloud，外版免关 SIP）。", ja: "「メディアと購入」が中国（CN）のため Qwen 枠になります。海外 Apple Account へ切り替えて再起動してください（メイン iCloud 維持・SIP 不要）。", en: "Media & Purchases is set to China (CN), which triggers the Qwen track. Switch to a non-China Apple Account and restart once (main iCloud unchanged, no SIP changes needed on overseas Macs).")
+                        : L("当前「媒体与购买项目」为国区 CN；切外区 Apple ID 后重启 1 次即可（不影响主 iCloud，免关 SIP）。", ja: "「メディアと購入」が中国（CN）です。海外 Apple Account へ切り替えて再起動してください（メイン iCloud 維持・SIP 不要）。", en: "Media & Purchases is set to China (CN). Switch to a non-China Apple Account and restart once (main iCloud unchanged, no SIP changes needed)."),
                     buttonLabel: L("打开账户设置", ja: "アカウント設定を開く", en: "Open Account Settings"),
                     destination: .settings(url: accountURL),
                     canRefreshPCC: false,
@@ -390,7 +401,9 @@ struct LaunchpadState {
             }
             if snapshot.hasRegionSpoofKext && snapshot.regionClass.isHardwareRegionReady && snapshot.eligibility.isChinaPolicyActiveByEligibility {
                 return LaunchNextAction(
-                    summary: L("区码已为海外，但资格仍滞留在千问轨；一键刷新 AI 资格并重启 1 次 Mac，系统会自动把千问重置为 ChatGPT。", ja: "地域コードは海外化済みですが資格が Qwen 枠のままです。AI 資格を更新して Mac を 1 回再起動すると自動で ChatGPT へ戻ります。", en: "Region code is overseas, but eligibility is still on the Qwen track. Refresh AI eligibility and restart once so macOS resets Qwen back to ChatGPT."),
+                    summary: onQwenOS
+                        ? L("区码已为海外，但资格仍滞留在千问轨；一键刷新 AI 资格并重启 1 次 Mac，系统会自动把千问重置为 ChatGPT。", ja: "地域コードは海外化済みですが資格が Qwen 枠のままです。AI 資格を更新して Mac を 1 回再起動すると自動で ChatGPT へ戻ります。", en: "Region code is overseas, but eligibility is still on the Qwen track. Refresh AI eligibility and restart once so macOS resets Qwen back to ChatGPT.")
+                        : L("区码伪装扩展已安装，一键刷新 AI 资格并重启 1 次 Mac 即可生效。", ja: "地域コード偽装拡張は導入済みです。AI 資格を更新して Mac を 1 回再起動してください。", en: "RegionSpoof is installed. Refresh AI eligibility and restart your Mac once to apply."),
                     buttonLabel: L("一键刷新 AI 资格", ja: "AI 資格をワンクリック更新", en: "Refresh AI Eligibility"),
                     destination: .builtInRegionSpoofRefresh,
                     canRefreshPCC: false,
@@ -399,7 +412,9 @@ struct LaunchpadState {
             }
             if snapshot.countrydCombined.contains("CN") {
                 return LaunchNextAction(
-                    summary: L("当前定位国家码含 CN，易触发中国千问轨；一键锁定美区海外定位并重启 1 次 Mac 即可切回 ChatGPT（免关 SIP）。", ja: "位置国コードに CN が残っています。米国ロケーションをロックして Mac を 1 回再起動すると Qwen 枠を解除できます（SIP 不要）。", en: "Your location country code includes CN, which can trigger the China Qwen track. Lock a US location and restart once to restore ChatGPT (no SIP changes needed)."),
+                    summary: onQwenOS
+                        ? L("当前定位国家码含 CN，易触发中国千问轨；一键锁定美区海外定位并重启 1 次 Mac 即可切回 ChatGPT（免关 SIP）。", ja: "位置国コードに CN が残っています。米国ロケーションをロックして Mac を 1 回再起動すると Qwen 枠を解除できます（SIP 不要）。", en: "Your location country code includes CN, which can trigger the China Qwen track. Lock a US location and restart once to restore ChatGPT (no SIP changes needed).")
+                        : L("当前定位国家码含 CN；一键锁定美区海外定位并重启 1 次 Mac（免关 SIP）。", ja: "位置国コードに CN が残っています。米国ロケーションをロックして Mac を 1 回再起動してください（SIP 不要）。", en: "Your location country code includes CN. Lock a US location and restart your Mac once (no SIP changes needed)."),
                     buttonLabel: L("一键切美区海外定位", ja: "米国ロケーションを設定", en: "Set US Location"),
                     destination: .builtInLocation(preset: .applePark, switchRegionToUS: false),
                     canRefreshPCC: false,
@@ -407,7 +422,9 @@ struct LaunchpadState {
                 )
             }
             return LaunchNextAction(
-                summary: L("条件已脱离中国轨，刷新服务并重启 1 次 Mac 后重进系统设置，扩展栏会自动从千问重置为 ChatGPT。", ja: "条件は海外枠へ移行済みです。サービスを更新し Mac を 1 回再起動して設定を開き直すと、自動で Qwen から ChatGPT へ切り替わります。", en: "Your Mac is off the China track. Refresh services, restart once, and reopen System Settings—Extensions will reset from Qwen back to ChatGPT."),
+                summary: onQwenOS
+                    ? L("条件已脱离中国轨，刷新服务并重启 1 次 Mac 后重进系统设置，扩展栏会自动从千问重置为 ChatGPT。", ja: "条件は海外枠へ移行済みです。サービスを更新し Mac を 1 回再起動して設定を開き直すと、自動で Qwen から ChatGPT へ切り替わります。", en: "Your Mac is off the China track. Refresh services, restart once, and reopen System Settings—Extensions will reset from Qwen back to ChatGPT.")
+                    : L("刷新服务并重启 1 次 Mac 后重进系统设置，检查并开启 ChatGPT 扩展。", ja: "サービスを更新し Mac を 1 回再起動して設定を開き直し、ChatGPT 拡張を確認してください。", en: "Refresh services, restart once, and reopen System Settings to enable the ChatGPT extension."),
                 buttonLabel: L("打开 Siri 与 ChatGPT 设置", ja: "Siri・ChatGPT 設定を開く", en: "Open Siri & ChatGPT Settings"),
                 destination: .settings(url: siriURL),
                 canRefreshPCC: true,

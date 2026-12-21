@@ -735,7 +735,20 @@ enum BuiltInAppleCDNSpeedupRunner {
 
     TMP_HOSTS=$(/usr/bin/mktemp /etc/hosts.macoverseas.XXXXXXXX)
     trap '/bin/rm -f "$TMP_HOSTS" 2>/dev/null || true' EXIT
-    /usr/bin/grep -v -E '# (macoverseas|temp)-apple-cdn-speedup' /etc/hosts > "$TMP_HOSTS" || true
+    grep_rc=0
+    /usr/bin/grep -v -E '# (macoverseas|temp)-apple-cdn-speedup' /etc/hosts > "$TMP_HOSTS" || grep_rc=$?
+    if [ "$grep_rc" -gt 1 ]; then
+      echo "读取或过滤 /etc/hosts 失败（exit $grep_rc），已中止以避免损坏 hosts。" >&2
+      exit "$grep_rc"
+    fi
+    if [ ! -s "$TMP_HOSTS" ] && [ -s /etc/hosts ]; then
+      # If every single line was a speedup marker that's still valid only when MATCHED equals total lines
+      total_lines=$(/usr/bin/wc -l < /etc/hosts | /usr/bin/tr -d ' ')
+      if [ "$MATCHED" -lt "$total_lines" ]; then
+        echo "过滤后临时 hosts 意外为空，已中止以避免清空 /etc/hosts。" >&2
+        exit 1
+      fi
+    fi
     /bin/chmod 644 "$TMP_HOSTS"
     /usr/sbin/chown 0:0 "$TMP_HOSTS"
     /bin/mv -f "$TMP_HOSTS" /etc/hosts
@@ -825,15 +838,33 @@ enum QwenBridgeClientKeyStore {
         let url = storageURL
         let dir = url.deletingLastPathComponent()
         let fm = FileManager.default
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.createDirectory(atPath: dir.path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = chmod(dir.path, 0o700)
         guard let data = try? JSONEncoder().encode(payload) else { return }
         let tmp = dir.appendingPathComponent(".qwenbridge-client-\(UUID().uuidString).tmp")
-        fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600])
-        chmod(tmp.path, 0o600)
-        if rename(tmp.path, url.path) != 0 {
-            try? fm.removeItem(at: tmp)
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        var ok = false
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { ok = true; return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                written += n
+            }
+            ok = true
+        }
+        _ = fchmod(fd, 0o600)
+        _ = fsync(fd)
+        _ = close(fd)
+        if !ok || rename(tmp.path, url.path) != 0 {
+            _ = unlink(tmp.path)
         } else {
-            chmod(url.path, 0o600)
+            _ = chmod(url.path, 0o600)
         }
     }
 
@@ -845,7 +876,10 @@ enum QwenBridgeClientKeyStore {
         if !normURL.isEmpty {
             payload.bySlot["\(provider.rawValue)|\(normURL)"] = trimmed
         }
-        payload.bySlot[provider.rawValue] = trimmed
+        // Never write a generic "custom" fallback slot so Relay A's API key can never autofill or leak into Relay B.
+        if provider != .custom {
+            payload.bySlot[provider.rawValue] = trimmed
+        }
         writePayload(payload)
     }
 
@@ -854,6 +888,9 @@ enum QwenBridgeClientKeyStore {
         let normURL = normalizedSlotURL(baseURL)
         if !normURL.isEmpty, let exact = payload.bySlot["\(provider.rawValue)|\(normURL)"], !exact.isEmpty {
             return exact
+        }
+        if provider == .custom {
+            return nil
         }
         if let byProvider = payload.bySlot[provider.rawValue], !byProvider.isEmpty {
             return byProvider
@@ -962,15 +999,21 @@ enum BuiltInQwenBridgeRunner {
     static func uninstall() -> BuiltInQwenBridgeOutcome {
         do {
             // Remove Admin Trust Settings in our interactive Aqua session BEFORE headless root cleanup.
-            if let trustErr = removeLocalCATrustInAquaIfNeeded() {
-                return trustErr
+            let trustRemoval = removeLocalCATrustInAquaIfNeeded()
+            if case .cancelled = trustRemoval {
+                return .cancelled
             }
             let promptText = L(
                 "Mac解锁助手需要管理员权限以停用千问桥接、撤销系统钥匙串中的本地限定 CA 并清理 /etc/hosts。",
                 ja: "MacOverseas は Qwen ブリッジの停止、ローカル限定 CA の削除、/etc/hosts の復元のために管理者権限を必要とします。",
                 en: "MacOverseas needs administrator privileges to stop Qwen Bridge, remove the scoped local CA from System Keychain, and clean up /etc/hosts."
             )
-            let (code, output) = try executeHelper(promptText: promptText, args: ["uninstall", "--skip-trust-remove"])
+            var helperArgs = ["uninstall"]
+            // Only skip root-side trust removal when Aqua explicitly verified or removed Admin trust.
+            if case .handledInAqua = trustRemoval {
+                helperArgs.append("--skip-trust-remove")
+            }
+            let (code, output) = try executeHelper(promptText: promptText, args: helperArgs)
             let outcome = parseOutput(command: "uninstall", exitCode: code, rawOutput: output)
             if case .uninstalled = outcome {
                 QwenBridgeClientKeyStore.clearAll()
@@ -982,7 +1025,7 @@ enum BuiltInQwenBridgeRunner {
     }
 
     static func testConnection(config: QwenBridgeConfig) -> (ok: Bool, summary: String) {
-        QwenBridgeLLMClient.testConnection(config: config)
+        QwenBridgeLLMClient.testConnection(config: config, language: AppLanguageManager.current.rawValue)
     }
 
     /// Runs a zero-sudo end-to-end probe against the live local 443 QwenBridge daemon
@@ -1046,15 +1089,20 @@ enum BuiltInQwenBridgeRunner {
                 en: "Unexpected response from local port 443 bridge (HTTP \(statusCode)). Click Save & Reload below to recover."
             ))
         }
-        if sse.contains("大模型调用失败") || sse.contains("尚未配置完整") {
+        if sse.contains("大模型调用失败")
+            || sse.contains("尚未配置完整")
+            || sse.contains("模型返回内容为空")
+            || sse.contains("（中断：")
+            || sse.contains("功能已关闭") {
             let errDetail = extractLocalBridgeErrorFromSSE(sse)
             return (false, errDetail)
         }
         let label = modelLabel.isEmpty ? "已配置模型" : modelLabel
+        let jaLabel = modelLabel.isEmpty ? "設定済みモデル" : modelLabel
         let enLabel = modelLabel.isEmpty ? "configured model" : modelLabel
         return (true, L(
             "全链路已通（CA 信任 + 443 守护进程 + 已存 Key + \(label) 正常响应）",
-            ja: "全経路テスト成功（CA 信頼 + 443 サービス + 保存済み Key + \(label) 応答 OK）",
+            ja: "全経路テスト成功（CA 信頼 + 443 サービス + 保存済み Key + \(jaLabel) 応答 OK）",
             en: "End-to-end check passed (CA trusted + port 443 daemon + saved key + \(enLabel) responded)"
         ))
     }
@@ -1075,7 +1123,7 @@ enum BuiltInQwenBridgeRunner {
     }
 
     static func fetchAvailableModels(config: QwenBridgeConfig) -> (ok: Bool, chatModels: [String], imageModels: [String], summary: String) {
-        QwenBridgeLLMClient.fetchAvailableModels(config: config)
+        QwenBridgeLLMClient.fetchAvailableModels(config: config, language: AppLanguageManager.current.rawValue)
     }
 
     private static func applyLocalCATrustInAquaIfNeeded(rawHelperOutput: String) -> BuiltInQwenBridgeOutcome? {
@@ -1131,18 +1179,25 @@ enum BuiltInQwenBridgeRunner {
         ))
     }
 
-    private static func removeLocalCATrustInAquaIfNeeded() -> BuiltInQwenBridgeOutcome? {
+    private enum AquaTrustRemovalResult {
+        case handledInAqua
+        case fallbackToHelper
+        case cancelled
+    }
+
+    private static func removeLocalCATrustInAquaIfNeeded() -> AquaTrustRemovalResult {
         let certPath = QwenBridgeConstants.publicCACertPath
         guard QwenBridgeTrustTool.isRegularRootOwnedFile(certPath),
-              let cert = QwenBridgeTrustTool.loadCertificate(fromPEMPath: certPath),
-              QwenBridgeTrustTool.isTrustedInAdminDomain(cert) else {
-            return nil
+              let cert = QwenBridgeTrustTool.loadCertificate(fromPEMPath: certPath) else {
+            return .fallbackToHelper
+        }
+        if !QwenBridgeTrustTool.isTrustedInAdminDomain(cert) {
+            return .handledInAqua
         }
         let status = QwenBridgeTrustTool.removeAdminTrust(cert)
-        if status == errSecSuccess { return nil }
+        if status == errSecSuccess { return .handledInAqua }
         if status == errSecUserCanceled || status == -60006 { return .cancelled }
-        // Non-fatal if already removed or non-interactive; let root helper still delete from System.keychain.
-        return nil
+        return .fallbackToHelper
     }
 
     private static func runWithConfig(subcommand: String, config: QwenBridgeConfig) -> BuiltInQwenBridgeOutcome {
@@ -1150,8 +1205,31 @@ enum BuiltInQwenBridgeRunner {
             let cfgData = try JSONEncoder().encode(config)
             let tempCfg = FileManager.default.temporaryDirectory
                 .appendingPathComponent("MacOverseasQwenCfg-" + UUID().uuidString + ".json")
-            FileManager.default.createFile(atPath: tempCfg.path, contents: cfgData, attributes: [.posixPermissions: 0o600])
+            let fd = open(tempCfg.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                throw BuiltInError(L("创建临时配置文件失败。", ja: "一時設定ファイルの作成に失敗しました。", en: "Failed to create temporary configuration file."))
+            }
             defer { try? FileManager.default.removeItem(at: tempCfg) }
+            var writeOK = false
+            cfgData.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { writeOK = true; return }
+                var written = 0
+                while written < rawBuf.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return
+                    }
+                    written += n
+                }
+                writeOK = true
+            }
+            _ = fchmod(fd, 0o600)
+            _ = fsync(fd)
+            _ = close(fd)
+            guard writeOK else {
+                throw BuiltInError(L("写入临时配置文件失败。", ja: "一時設定ファイルの書き込みに失敗しました。", en: "Failed to write temporary configuration file."))
+            }
 
             let promptText = (subcommand == "update-config")
                 ? L("Mac解锁助手需要管理员权限以更新加密保存的千问桥接模型配置并热重载服务。", ja: "MacOverseas は Qwen ブリッジの設定を更新しサービスをリロードするため管理者権限を必要とします。", en: "MacOverseas needs administrator privileges to update the encrypted Qwen Bridge config and reload the service.")

@@ -1,6 +1,21 @@
 import AppKit
 import QuartzCore
 
+/// Draws an SF Symbol tinted cleanly with `color` while preserving transparent inner cutouts on `.fill` multi-layer symbols
+/// (unlike `.init(paletteColors: [color])`, which paints both primary and secondary layers identically into a solid blob).
+private func drawTintedMonochromeSymbol(_ symbol: NSImage, in rect: NSRect, color: NSColor, flipped: Bool) {
+    let mono = symbol.withSymbolConfiguration(.preferringMonochrome()) ?? symbol
+    let size = rect.size
+    guard size.width > 0, size.height > 0 else { return }
+    let tinted = NSImage(size: size, flipped: flipped) { bounds in
+        mono.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: flipped, hints: nil)
+        color.setFill()
+        bounds.fill(using: .sourceAtop)
+        return true
+    }
+    tinted.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: flipped, hints: nil)
+}
+
 extension ScenarioID {
     var launchIcon: NSImage {
         let path: String
@@ -21,12 +36,13 @@ extension ScenarioID {
         if FileManager.default.fileExists(atPath: path) {
             return NSWorkspace.shared.icon(forFile: path)
         }
-        let glyph = NSImage(systemSymbolName: sfSymbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(paletteColors: [.white]))
+        let glyph = NSImage(systemSymbolName: sfSymbol, accessibilityDescription: nil)
         return NSImage(size: NSSize(width: 68, height: 68), flipped: false) { _ in
             tint.setFill()
             NSBezierPath(roundedRect: NSRect(x: 6, y: 6, width: 56, height: 56), xRadius: 13, yRadius: 13).fill()
-            glyph?.draw(in: NSRect(x: 18, y: 18, width: 32, height: 32))
+            if let glyph {
+                drawTintedMonochromeSymbol(glyph, in: NSRect(x: 18, y: 18, width: 32, height: 32), color: .white, flipped: false)
+            }
             return true
         }
     }
@@ -38,12 +54,13 @@ extension LaunchpadTileID {
         if let bundled = FeedbackAssetLoader.bundledImage(named: "icon-multi-ai-bridge", ext: "png") {
             return bundled
         }
-        let glyph = NSImage(systemSymbolName: "bolt.shield.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(paletteColors: [.white]))
+        let glyph = NSImage(systemSymbolName: "bolt.shield.fill", accessibilityDescription: nil)
         return NSImage(size: NSSize(width: 68, height: 68), flipped: false) { _ in
             NSColor.systemIndigo.setFill()
             NSBezierPath(roundedRect: NSRect(x: 6, y: 6, width: 56, height: 56), xRadius: 13, yRadius: 13).fill()
-            glyph?.draw(in: NSRect(x: 18, y: 18, width: 32, height: 32))
+            if let glyph {
+                drawTintedMonochromeSymbol(glyph, in: NSRect(x: 18, y: 18, width: 32, height: 32), color: .white, flipped: false)
+            }
             return true
         }
     }
@@ -278,10 +295,12 @@ final class LaunchActionButton: NSButton {
                 in: NSRect(origin: NSPoint(x: x.rounded(), y: y.rounded()), size: imageSize),
                 from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil
             )
-        } else {
-            image?.withSymbolConfiguration(.init(paletteColors: [glyphInk]))?.draw(
+        } else if let symbolImage = image {
+            drawTintedMonochromeSymbol(
+                symbolImage,
                 in: NSRect(origin: NSPoint(x: x.rounded(), y: y.rounded()), size: imageSize),
-                from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil
+                color: glyphInk,
+                flipped: true
             )
         }
         let tx = tall ? max(horizontalPad, bounds.midX - textSize.width / 2) : left + imageSize.width + gap
@@ -603,10 +622,7 @@ func makeChoiceTile(
     let button = LaunchActionButton(title, symbol: symbol, symbolTint: symbolTint, primary: primary, action: action)
     button.font = .systemFont(ofSize: 13.5, weight: .semibold)
     button.imagePosition = .imageAbove
-    var cfg = NSImage.SymbolConfiguration(pointSize: 28, weight: .medium)
-    if !primary, let symbolTint {
-        cfg = cfg.applying(.init(paletteColors: [symbolTint]))
-    }
+    let cfg = NSImage.SymbolConfiguration(pointSize: 28, weight: .medium)
     button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
         .withSymbolConfiguration(cfg)
     return button

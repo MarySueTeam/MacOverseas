@@ -5,6 +5,31 @@ All notable changes to **Mac解锁助手（MacOverseas）** are documented in th
 ## [Unreleased]
 
 ### 更新内容
+- **全量发布前高危隐患修复与千问桥接生产级加固（4 项 P0 阻断 + 全用户核心 P1 + 千问桥接全量 P1 加固）**：
+  - **P0-1 `/private/etc/hosts` 零擦空与原子锁写**：`QwenBridgeHostsBlock` 改用无损字节读取（UTF-8 失败自动降级 ISO-Latin-1，绝不再以 `?? ""` 清空非 UTF-8 hosts），兼容 CRLF 行尾并仅移除成对 `BEGIN...END` 块防孤立标记删光尾部；`QwenBridgeMain` 重写 `writeAtomic` 为 POSIX `open(..., O_EXCL|O_NOFOLLOW)` + `fsync` + 目录 `fsync` 并加 `flock` 锁；同步修复旧 CDN 还原脚本 `grep -v || true` 吞错截空 `/etc/hosts` 的风险。
+  - **P0-2 杜绝 3 条跨厂商/跨中转 API Key 泄漏链**：`QwenBridgeConfig.resolvedImageTarget()` 与 `mergedPreservingSecrets()` 协议层严禁跨厂商/跨 Host 复用或继承旧 Key；`QwenBridgeClientKeyStore` 改用 POSIX `0600` 原子写入且 `.custom` 严格按 `custom|<normalizedURL>` 隔离；千问弹窗切换服务商/自定义中转 URL 时不再把旧密钥发往新地址，跨厂商绘图强制使用对应厂商独立 Key 并保留 `imageBaseURL`。
+  - **P0-3 防浏览器 `no-cors` CSRF 后台盗刷额度**：`QwenBridgeOrchestrator` 对 `/v1/sessions/...`、`/gateway/oauth2/token` 与 `/gateway/oauth2/revoke` 拒绝携带 `Origin`、非 `none` `Sec-Fetch-Site` 或非 JSON `Content-Type` 的跨站 POST（返回 `HTTP 403`）。
+  - **P0-4 流式与透传超时并发安全**：`StreamingSSEDelegate` 与 `handleStreaming` 全路径收口 `closed`/`didEmit`/`sseStream` 锁状态杜绝超时竞态与双 HTTP 头；`QwenDirectPassthrough.exchangeRawTLS` 仅在干净收完时返回正文（超时丢弃半包返 502）并设 16 MiB 上限。
+  - **千问桥接生产级 P1 加固**：本地免手机 OAuth 禁用功能时严禁透传阿里服务器（改为本地 SSE 提示）；生图外部 URL 下载新增严格 `https://` + 私网/回环/DNS/重定向 SSRF 拦截与 12 MiB 流式限流；LaunchDaemon 分离 I/O 与工作并发限流队列、增设 15s 读超时与客户端断连取消上游请求、SSE 收到首行释放 `rawBuffer`、`QwenImageStore` 增加 TTL 淘汰与日志 5 MiB 截断及卸载清理；CA 有效期升至 1825 天（长于 820 天叶证书）、PKSC#12 密码改经 `env:` 传递、`bootout` 等待旧进程退出、过期/损坏自愈与全量 CA 清扫；修复 RFC 1035 DNS 混合标签+`0xC0` 压缩指针解析 Bug 及 Fake-IP 缓存更新；兼容 `deepseek-reasoner`、OpenAI `max_completion_tokens`、推理模型连通测试、Gemini 联网优先策略、`<thinking>`/`<thought>` 实时过滤、Anthropic/Gemini 空消息过滤与多轮历史去重，并本地化测连/拉模型三语提示。
+  - **核心体检、隐私脱敏、原生 UI 与网页诊断器 P1 修复**：修复 `FOUNDATION_MODELS == 2` 在 macOS 26.x 误启 27.3 千问桥接及 macOS 15/26 ChatGPT 扩展串台 27.3 文案；修复海外家宽直连降级 `ipinfo.io` 及规则直连本机家宽时的脱敏漏口，并将 `AIHandoff` 长链接路径脱敏为 `~/Library/Caches/...`（POSIX `0600` 原子写入）避免泄露本机用户名；修复 Maps 探测把 HTTP 407/429/451/5xx 误判为绿灯；为 `AppDelegate` 补齐 `NSWindowDelegate` 防止提权忙碌期 `⌘W` 造成无窗口僵尸进程，并给全量菜单快捷键加 `busyOperation` 守卫；清理千问弹窗 3 处强引用循环与切服务商异步竞态；修复 `LaunchActionButton` 多图层 `.fill` SF Symbol 塌陷为实心白点与 `GlassSurfaceView`/`GlassBadgePill` 缺 `wantsUpdateLayer = true` 描边/居中问题；升级 `docs/engine.js` 报告诊断器覆盖 v1.3.x 阻塞项与三语报告；清理中/日 README 残留 `*(即将发版)*`/`*(近日公開)*` 并在三语隐私披露补充 `cp4.cloudflare.com`。
+
+### 修改内容
+- `Helper/QwenBridgeProtocol.swift`、`Helper/QwenBridgeMain.swift`、`Helper/QwenBridgeServer.swift`、`Helper/QwenBridgeLLM.swift`（`HIGH-RISK`）：千问桥接 P0+P1 全套安全、并发、DNS、SSRF、证书生命周期与大模型兼容加固。
+- `Sources/BuiltInEngines.swift`、`Sources/CompanionCore.swift`、`Sources/AIHandoff.swift`、`Sources/LaunchpadLogic.swift`（`HIGH-RISK`）：旧 CDN hosts 还原保护、API Key 按 URL 严格隔离、Aqua 信任清理回退、macOS 15/26 轨道隔离、家宽与 `~` 路径脱敏、Maps 5xx 校验与 `readQwenBridgeStatus` 证书有效性校验。
+- `Sources/main.swift`、`Sources/LaunchpadViews.swift`、`Sources/GlassUI.swift`：`NSWindowDelegate` 防忙碌期关窗僵尸态、菜单忙碌锁、千问弹窗弱引用/请求序号/跨厂商 Key 校验、SF Symbol 单色镂空渲染修复与 `wantsUpdateLayer` 补齐。
+- `docs/engine.js`、`README.md`、`README.ja.md`、`README.en.md`：网页诊断器对齐 v1.3.x 与三语文档修正。
+- `Tests/QwenBridgeTests.swift`、`Tests/main.swift`、`Tests/LaunchpadTests.swift`（`HIGH-RISK`）：新增第 10 组 QwenBridge 安全/兼容回归、第 26 组 CompanionCore/JS 回归及 Launchpad 密钥隔离/路径脱敏/生命周期断言。
+- `CHANGELOG.md`：记录本轮高危安全修复与验证结果。
+
+### 原因与踩坑
+- 发版前全仓库三路代码审计定位出 4 个真实 P0 阻断与多项 P1 缺陷（含非 UTF-8 `/etc/hosts` 擦空、跨厂商/中转 API Key 外泄、`no-cors` CSRF、流式超时竞态、macOS 26.x 误启千问桥接、海外家宽与本机用户名脱敏漏口、提权忙碌期关窗变僵尸进程及 `.fill` SF Symbol 塌成实心白点）；本轮一次性彻底修复并全部固化为零 `sudo` 回归测试。
+
+### 验证方式
+- 运行 `node --check docs/engine.js docs/app.js docs/rules.generated.js`、`bash build.sh /tmp/MacOverseas-hardening-verify.app`（26 项核心与 Swift↔JS 单测 + 10 项 QwenBridge 环回 TLS/安全加固单测 + Launchpad 三语 UI 单测 + Universal 2 编译与 Ad-hoc 验签，零编译警告）与 `python3 Tools/loop/audit_repo.py --ci` 全量通过。
+
+---
+
+### 更新内容
 - **S0 无人值守可靠性加固（修复 Cloudflare 403/1010 Webhook 拦截 + 外部存活监控 + 并发锁与两阶段幂等 + Loop 自动隐身）**：
   - **并发覆写与吞消息防线**：`Tools/loop/fetch_github_delta.py` 与 `Tools/loop/fetch_x_delta.py` 新增 `fcntl.flock` 排他锁、`snapshot_id` 强校验（`ack --id <id>` 不匹配时拒绝提交，防止并发 `check` 覆盖快照导致永久漏回）以及 `heartbeat/loop1.json` / `heartbeat/loop2.json` 心跳落盘。
   - **X `@yushubot` 两阶段幂等发件箱与新号降频**：`Tools/loop/x_reply_guard.py` 新增 `begin-send`（点击 Reply 前原子落盘 `status: "sending"`）与 `pending-sends`（掉线重启先核实再发，杜绝重复回复）、全操作加 `flock`、新号首月默认上限收敛为 `6 条/日` 与 `45～90 秒` 随机抖动冷却。

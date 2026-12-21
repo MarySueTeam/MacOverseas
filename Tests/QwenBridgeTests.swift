@@ -1280,6 +1280,243 @@ qTest("9. Dual-mode Qwen OAuth supports instant no-phone local sign-in, security
     qExpect(realTokenRes.statusCode == 200 && String(decoding: realTokenRes.body, as: UTF8.self) == "UPSTREAM_ALIBABA_OK" && passthroughCount == 2, "Real Qwen OAuth code must pass through to Alibaba")
 }
 
+// MARK: - 10. Production Hardening P0 & P1 Regressions (Hosts, Key Isolation, CSRF, SSRF, Local OAuth, DNS, LLM)
+
+qTest("10. Production hardening: lossless hosts, cross-vendor key isolation, CSRF guard, local-OAuth zero-leak, SSRF, DNS & LLM compat") {
+    // (a) P0-1: Non-UTF-8 hosts file (GBK comment) is preserved byte-for-byte without wiping localhost; CRLF & orphan BEGIN are safe
+    let hostsDir = FileManager.default.temporaryDirectory.appendingPathComponent("qwen-hosts-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: hostsDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: hostsDir) }
+    let gbkHostsPath = hostsDir.appendingPathComponent("hosts").path
+    var rawGBKBytes = Data("127.0.0.1 localhost\n# ".utf8)
+    rawGBKBytes.append(contentsOf: [0xB2, 0xE2, 0xCA, 0xD4]) // GBK "测试" (invalid UTF-8)
+    rawGBKBytes.append(Data("\n::1 localhost\n".utf8))
+    try rawGBKBytes.write(to: URL(fileURLWithPath: gbkHostsPath))
+    let (decodedHosts, enc) = try QwenBridgeHostsBlock.readHostsFileLossless(at: gbkHostsPath)
+    qExpect(enc == .isoLatin1 && decodedHosts.contains("127.0.0.1 localhost"), "Non-UTF-8 hosts must fall back losslessly to ISO-Latin-1 instead of returning empty")
+    let appliedHosts = QwenBridgeHostsBlock.applyBlock(to: decodedHosts)
+    let appliedBytes = QwenBridgeHostsBlock.encodeHostsContent(appliedHosts, encoding: enc)
+    try appliedBytes.write(to: URL(fileURLWithPath: gbkHostsPath))
+    let (reRead, enc2) = try QwenBridgeHostsBlock.readHostsFileLossless(at: gbkHostsPath)
+    qExpect(QwenBridgeHostsBlock.containsBlock(in: reRead), "Applied hosts block must be detected in non-UTF-8 hosts")
+    let restoredHosts = QwenBridgeHostsBlock.removeBlock(from: reRead)
+    let restoredBytes = QwenBridgeHostsBlock.encodeHostsContent(restoredHosts, encoding: enc2)
+    qExpect(restoredBytes == rawGBKBytes, "Non-UTF-8 hosts bytes must round-trip losslessly after apply + remove")
+
+    let crlfHosts = "127.0.0.1 localhost\r\n\(QwenBridgeConstants.hostsBeginMarker)\r\n127.0.0.1 prod-yabuli.qianwen.com\r\n\(QwenBridgeConstants.hostsEndMarker)\r\n10.0.0.2 nas.local\r\n"
+    qExpect(QwenBridgeHostsBlock.containsBlock(in: crlfHosts), "CRLF hosts block must be detected")
+    let crlfRemoved = QwenBridgeHostsBlock.removeBlock(from: crlfHosts)
+    qExpect(!crlfRemoved.contains("prod-yabuli") && crlfRemoved.contains("10.0.0.2 nas.local"), "CRLF removeBlock must cleanly remove markers and preserve trailing entries")
+
+    let orphanHosts = "127.0.0.1 localhost\n\(QwenBridgeConstants.hostsBeginMarker)\n10.0.0.9 must-keep.local\n"
+    let orphanCleaned = QwenBridgeHostsBlock.removeBlock(from: orphanHosts)
+    qExpect(orphanCleaned.contains("10.0.0.9 must-keep.local"), "Orphan BEGIN without matching END must NOT delete trailing user hosts entries")
+
+    // (b) P0-2: Cross-vendor image key isolation & mergedPreservingSecrets provider/URL guard
+    var claudeCfg = QwenBridgeConfig.defaultConfig
+    claudeCfg.provider = .claude
+    claudeCfg.apiFormat = .anthropic
+    claudeCfg.baseURL = QwenBridgeProviderID.claude.defaultBaseURL
+    claudeCfg.apiKey = "sk-ant-secret"
+    claudeCfg.enableImage = true
+    claudeCfg.imageMode = .openai
+    claudeCfg.imageAPIKey = ""
+    qExpect(claudeCfg.resolvedImageTarget() == nil, "Cross-vendor OpenAI image target with empty imageAPIKey must NEVER reuse Anthropic chat key")
+    claudeCfg.imageAPIKey = "sk-openai-separate"
+    let validCross = claudeCfg.resolvedImageTarget()
+    qExpect(validCross?.apiKey == "sk-openai-separate" && validCross?.isOpenAI == true, "Cross-vendor image target must use its own separate imageAPIKey")
+
+    var prevOpenAI = QwenBridgeConfig.defaultConfig
+    prevOpenAI.provider = .openai
+    prevOpenAI.baseURL = QwenBridgeProviderID.openai.defaultBaseURL
+    prevOpenAI.apiKey = "sk-openai-old"
+    var switchedAnthropic = QwenBridgeConfig.defaultConfig
+    switchedAnthropic.provider = .claude
+    switchedAnthropic.baseURL = QwenBridgeProviderID.claude.defaultBaseURL
+    switchedAnthropic.apiKey = ""
+    switchedAnthropic.keepExistingAPIKey = true
+    let mergedSwitched = switchedAnthropic.mergedPreservingSecrets(previous: prevOpenAI)
+    qExpect(mergedSwitched.apiKey.isEmpty, "mergedPreservingSecrets must NEVER copy OpenAI key when switching to Anthropic")
+
+    var prevRelayA = QwenBridgeConfig.defaultConfig
+    prevRelayA.provider = .custom
+    prevRelayA.baseURL = "https://relay-a.example/v1"
+    prevRelayA.apiKey = "sk-relay-a"
+    var nextRelayB = prevRelayA
+    nextRelayB.baseURL = "https://relay-b.example/v1"
+    nextRelayB.apiKey = ""
+    nextRelayB.keepExistingAPIKey = true
+    qExpect(nextRelayB.mergedPreservingSecrets(previous: prevRelayA).apiKey.isEmpty, "mergedPreservingSecrets must NEVER copy Relay A key to Relay B")
+
+    // (c) P0-3 & P1-1: Browser no-cors CSRF guard + Local OAuth disabled-feature zero-Alibaba-leak
+    var upstreamCalls = 0
+    var passthroughCalls = 0
+    var guardCfg = QwenBridgeConfig.defaultConfig
+    guardCfg.provider = .openai
+    guardCfg.apiKey = "sk-paid"
+    guardCfg.enableChat = false
+    guardCfg.enableCompose = false
+    guardCfg.enableVision = false
+    let guardOrch = QwenBridgeOrchestrator(
+        config: guardCfg,
+        chatExecutor: { _, _, _, _, _ in
+            upstreamCalls += 1
+            return QwenLLMReply(text: "PAID_OK", toolCalls: [], citations: [])
+        },
+        passthroughExecutor: { _ in
+            passthroughCalls += 1
+            return QwenHTTPResponse.plain("ALIBABA_HIT", statusCode: 200, reason: "OK").serialize()
+        }
+    )
+    let siriPayload = Data(#"{"input":[{"type":"message","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}]}"#.utf8)
+    let csrfOriginReq = QwenHTTPRequest(
+        method: "POST", path: "/v1/sessions/responses", httpVersion: "HTTP/1.1",
+        headers: ["host": QwenBridgeConstants.siriHost, "content-type": "application/json", "origin": "https://evil.example"],
+        rawHeaders: [], body: siriPayload
+    )
+    qExpect(String(decoding: guardOrch.handle(csrfOriginReq), as: UTF8.self).hasPrefix("HTTP/1.1 403"), "Requests with Origin header must be blocked with 403")
+
+    let noCorsTextReq = QwenHTTPRequest(
+        method: "POST", path: "/v1/sessions/responses", httpVersion: "HTTP/1.1",
+        headers: ["host": QwenBridgeConstants.siriHost, "content-type": "text/plain"],
+        rawHeaders: [], body: siriPayload
+    )
+    qExpect(String(decoding: guardOrch.handle(noCorsTextReq), as: UTF8.self).hasPrefix("HTTP/1.1 403"), "no-cors text/plain POST to /v1/sessions/responses must be blocked with 403")
+
+    let csrfTokenReq = QwenHTTPRequest(
+        method: "POST", path: "/gateway/oauth2/token", httpVersion: "HTTP/1.1",
+        headers: ["host": QwenBridgeConstants.oauthHost, "sec-fetch-site": "cross-site"],
+        rawHeaders: [], body: Data("grant_type=refresh_token&refresh_token=mo_local_rt_1234567890abcdef".utf8)
+    )
+    qExpect(String(decoding: guardOrch.handle(csrfTokenReq), as: UTF8.self).hasPrefix("HTTP/1.1 403"), "Cross-site token POST must be blocked with 403")
+
+    // Local OAuth token with disabled chat/compose/vision must NEVER hit passthroughExecutor (Alibaba)
+    let localTok = (QwenLocalOAuth.makeTokenResponse(label: "Test")["access_token"] as? String) ?? ""
+    let disabledChatReq = QwenHTTPRequest(
+        method: "POST", path: "/v1/sessions/responses", httpVersion: "HTTP/1.1",
+        headers: ["host": QwenBridgeConstants.siriHost, "content-type": "application/json", "authorization": "Bearer \(localTok)", "user-agent": "Siri/27.3"],
+        rawHeaders: [], body: siriPayload
+    )
+    let disabledChatResp = String(decoding: guardOrch.handle(disabledChatReq), as: UTF8.self)
+    qExpect(disabledChatResp.contains("text/event-stream") && disabledChatResp.contains("未向阿里千问转发任何数据"), "Disabled feature under local OAuth must return local SSE notice")
+    qExpect(upstreamCalls == 0 && passthroughCalls == 0, "Neither paid LLM nor Alibaba passthrough may fire on CSRF or disabled local-OAuth requests")
+
+    // (d) P1-3: Image download SSRF URL validator
+    for badURL in [
+        "http://example.com/img.png",
+        "file:///etc/passwd",
+        "https://127.0.0.1/img.png",
+        "https://localhost/img.png",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.5/img.png",
+        "https://192.168.1.1/img.png",
+        "https://[::1]/img.png",
+        "https://prod-yabuli.qianwen.com/v1/sessions/responses",
+    ] {
+        var blocked = false
+        do { try QwenBridgeLLMClient.validateExternalImageURL(URL(string: badURL)!) } catch { blocked = true }
+        qExpect(blocked, "SSRF validator must reject \(badURL)")
+    }
+    try QwenBridgeLLMClient.validateExternalImageURL(URL(string: "https://oaidalleapiprodscus.blob.core.windows.net/test.png")!)
+
+    // (e) P1-2: ImageStore TTL expiry, HTTP parser strict Content-Length & multi-Cookie merge, parseDataURL empty mime
+    let ttlStore = QwenImageStore(ttlSeconds: 60)
+    let tinyPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+    let storedImg = ttlStore.store(data: tinyPNG, now: 1000)
+    qExpect(storedImg != nil && ttlStore.lookup(id: storedImg!.id, now: 1030) != nil, "Stored image must exist before TTL")
+    qExpect(ttlStore.lookup(id: storedImg!.id, now: 1065) == nil, "Stored image must expire after TTL")
+
+    let badCLBuf = Data("POST /v1/sessions/responses HTTP/1.1\r\nHost: prod-yabuli.qianwen.com\r\nContent-Length: notanumber\r\n\r\n".utf8)
+    if case .invalid = QwenHTTPParser.tryParse(badCLBuf) {} else {
+        qExpect(false, "Non-numeric Content-Length must fail with .invalid")
+    }
+    let multiCookieBuf = Data("GET /gateway/oauth2/authorize HTTP/1.1\r\nHost: oauth2-open.qianwen.com\r\nCookie: a=1\r\nCookie: mo_oauth_mode=upstream\r\n\r\n".utf8)
+    if case .complete(let parsedMC) = QwenHTTPParser.tryParse(multiCookieBuf) {
+        qExpect(QwenLocalOAuth.hasUpstreamCookie(parsedMC.headers["cookie"]) && (parsedMC.headers["cookie"]?.contains("a=1") == true), "Multiple Cookie headers must be merged with '; '")
+    } else {
+        qExpect(false, "Multi-cookie request must parse cleanly")
+    }
+    let emptyMime = QwenProtocol.parseDataURL("data:;base64,AAAA")
+    qExpect(emptyMime?.mime == "image/jpeg" && emptyMime?.base64 == "AAAA", "parseDataURL with empty mime must default to image/jpeg")
+
+    // (f) P1-5: RFC 1035 DNS parser handles hybrid label + 0xC0 compression pointer (Alibaba CDN CNAME chain) & validates txid/QR/RCODE
+    let txid: UInt16 = 0x1234
+    var dnsPkt: [UInt8] = [
+        0x12, 0x34, // txid
+        0x81, 0x80, // QR=1, RD=1, RA=1, RCODE=0
+        0x00, 0x01, // QDCOUNT=1
+        0x00, 0x02, // ANCOUNT=2 (1 CNAME + 1 A with hybrid label+pointer)
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    // Question: oauth2.qianwen.com (offset 12)
+    dnsPkt += [6] + Array("oauth2".utf8) + [7] + Array("qianwen".utf8) + [3] + Array("com".utf8) + [0]
+    dnsPkt += [0x00, 0x01, 0x00, 0x01]
+    // Answer 1 (CNAME): pointer 0xC0 0x0C, TYPE=5, CLASS=1, TTL=60, RDLEN=2, RDATA=0xC0 0x0C
+    dnsPkt += [0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x0C]
+    // Answer 2 (A): hybrid name "cdn" + pointer 0xC0 0x13 ("qianwen.com"), TYPE=1, CLASS=1, TTL=60, RDLEN=4, IP=47.96.12.34
+    dnsPkt += [3] + Array("cdn".utf8) + [0xC0, 0x13, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 47, 96, 12, 34]
+    qExpect(QwenDirectPassthrough.parseDNSARecord(from: dnsPkt, length: dnsPkt.count, expectedTxID: txid) == "47.96.12.34", "RFC 1035 parser must decode A record after hybrid label+0xC0 pointer")
+    qExpect(QwenDirectPassthrough.parseDNSARecord(from: dnsPkt, length: dnsPkt.count, expectedTxID: 0x9999) == nil, "DNS parser must reject mismatched txid")
+
+    // (g) P1-6: LLM compatibility (LiveTextFilter <thinking>/<thought>, DeepSeek reasoner, OpenAI max_completion_tokens, Gemini web search priority, Anthropic coalescing, session history dedup)
+    var thinkFilter = QwenBridgeLLMClient.LiveTextFilter()
+    qExpect(thinkFilter.push("<think") == "" && thinkFilter.push("ing>secret plan</thin") == "" && thinkFilter.push("king> Real answer") == "Real answer", "LiveTextFilter must strip split <thinking> tags")
+    var thoughtFilter = QwenBridgeLLMClient.LiveTextFilter()
+    qExpect(thoughtFilter.push("<thought>hidden</thought>\nVisible") == "Visible", "LiveTextFilter must strip <thought> tags")
+
+    var dsReasoner = QwenBridgeConfig.defaultConfig
+    dsReasoner.provider = .deepseek
+    dsReasoner.apiFormat = .openaiChat
+    dsReasoner.baseURL = QwenBridgeProviderID.deepseek.defaultBaseURL
+    dsReasoner.model = "deepseek-reasoner"
+    dsReasoner.apiKey = "sk-ds"
+    let dsReq = try QwenBridgeLLMClient.buildChatRequest(config: dsReasoner, systemPrompt: "sys", messages: [QwenMessage(role: "user", parts: [.text("hi")])], includeImageTool: false, includeWebSearch: false)
+    let dsBody = (try JSONSerialization.jsonObject(with: dsReq.httpBody!) as? [String: Any]) ?? [:]
+    qExpect(dsBody["thinking"] == nil, "deepseek-reasoner must NOT inject thinking:disabled")
+
+    var o3Chat = QwenBridgeConfig.defaultConfig
+    o3Chat.provider = .openai
+    o3Chat.apiFormat = .openaiChat
+    o3Chat.baseURL = QwenBridgeProviderID.openai.defaultBaseURL
+    o3Chat.model = "o3-mini"
+    o3Chat.apiKey = "sk-o3"
+    let o3Req = try QwenBridgeLLMClient.buildChatRequest(config: o3Chat, systemPrompt: "sys", messages: [QwenMessage(role: "user", parts: [.text("hi")])], includeImageTool: false, includeWebSearch: false, maxTokens: 512)
+    let o3Body = (try JSONSerialization.jsonObject(with: o3Req.httpBody!) as? [String: Any]) ?? [:]
+    qExpect((o3Body["max_completion_tokens"] as? Int) == 512 && o3Body["max_tokens"] == nil, "o3/gpt-5 openaiChat must use max_completion_tokens")
+
+    var gemCfg = QwenBridgeConfig.defaultConfig
+    gemCfg.provider = .gemini
+    gemCfg.apiFormat = .gemini
+    gemCfg.baseURL = QwenBridgeProviderID.gemini.defaultBaseURL
+    gemCfg.model = "gemini-3-flash-preview"
+    gemCfg.apiKey = "AIza-test"
+    let gemWebReq = try QwenBridgeLLMClient.buildChatRequest(config: gemCfg, systemPrompt: "sys", messages: [QwenMessage(role: "user", parts: [.text("今天东京天气")])], includeImageTool: true, includeWebSearch: true)
+    let gemWebStr = String(decoding: gemWebReq.httpBody!, as: UTF8.self)
+    qExpect(gemWebStr.contains("google_search"), "Gemini with web search + image enabled must preserve google_search for normal queries")
+    let gemDrawReq = try QwenBridgeLLMClient.buildChatRequest(config: gemCfg, systemPrompt: "sys", messages: [QwenMessage(role: "user", parts: [.text("帮我画一只猫")])], includeImageTool: true, includeWebSearch: true)
+    let gemDrawStr = String(decoding: gemDrawReq.httpBody!, as: UTF8.self)
+    qExpect(gemDrawStr.contains("generate_image"), "Gemini with explicit drawing intent must emit generate_image tool")
+
+    let rawMsgs = [
+        QwenMessage(role: "user", parts: [.text("a")]),
+        QwenMessage(role: "user", parts: [.text("b")]),
+        QwenMessage(role: "assistant", parts: [.imageRef(id: "x", mime: "image/png")]),
+        QwenMessage(role: "user", parts: [.text("c")]),
+    ]
+    let normMsgs = QwenBridgeLLMClient.normalizedMessagesForProvider(rawMsgs)
+    qExpect(normMsgs.count == 1 && normMsgs[0].role == "user" && normMsgs[0].parts.count == 3, "Empty imageRef turns must be stripped and adjacent same-role turns coalesced")
+
+    let prior = [QwenMessage(role: "user", parts: [.text("q1")]), QwenMessage(role: "assistant", parts: [.text("a1")])]
+    let fullTurn = prior + [QwenMessage(role: "user", parts: [.text("q2")])]
+    qExpect(QwenBridgeOrchestrator.mergeSessionMessages(prior: prior, incoming: fullTurn).count == 3, "mergeSessionMessages must deduplicate overlapping multi-turn history")
+
+    // (h) Cert validity check: CA > 1800d and leaf valid >= 30d
+    let certDir = hostsDir.appendingPathComponent("certs").path
+    let mat = try QwenBridgeCertTool.generateConstrainedCertificates(in: certDir)
+    qExpect(QwenBridgeCertTool.isCertificateValid(atPEMPath: mat.caCertPath, minRemainingDays: 1800), "CA certificate must be valid for > 1800 days (strictly longer than 820d leaf)")
+    qExpect(QwenBridgeCertTool.isPKCS12LeafValid(atP12Path: mat.leafP12Path, passphrase: mat.p12Passphrase, minRemainingDays: 800), "Leaf certificate inside PKCS#12 must be valid for >= 800 days")
+}
+
         print("ALL \(qwenPassed) QWENBRIDGE UNIT & LIVE LOOPBACK TLS TESTS PASSED.")
     }
 }
