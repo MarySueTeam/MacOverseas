@@ -82,7 +82,7 @@ SKIP_DMG_LAYOUT=1 bash Tools/package.sh /tmp/MacOverseas-pkg-verify
 
 1. **已放权：用户疑问即时回复（GitHub Issue & X `@yushubot`）**：
    - **GitHub Issues（Loop 1）**：遇到明确的用户使用疑问、兼容性咨询、排障求助或未复现 Bug 礼貌追问，在核实仓库代码/文档事实且确认该轮尚未回复后，可直接调用 `gh issue comment <num> -R yushu-ing/MacOverseas` 立即公开回复，并将回复全文与评论链接同步归档至本机 `~/.yushu/macoverseas-loop/drafts/github/` 与通知邮件。
-   - **X / Twitter（Loop 2，仅限官方机器人 `@yushubot`）**：遇到明确的用户疑问/咨询/故障追问，经 `Tools/loop/x_reply_guard.py check` 硬校验后，由登录 `@yushubot` 的浏览器会话立即公开回复（必须带真实 `@author`、严格 ≤ 280 加权字符含 `t.co` 规则、防隐私路径泄漏），回复后调用 `x_reply_guard.py record` 写入 `~/.yushu/xbot-mail/reply-history.jsonl` 并邮件同步；超出单轮 2 条上限或遇验证暂停的待回项必须通过 `x_reply_guard.py queue-add` 进入持久化待发队列 `x-reply-queue.json`，供后续轮次续发。
+   - **X / Twitter（Loop 2，仅限官方机器人 `@yushubot`）**：遇到明确的用户疑问/咨询/故障追问，经 `Tools/loop/x_reply_guard.py begin-send` 两阶段发件箱硬校验与加锁（必须带真实 `@author`、严格 ≤ 280 加权字符含 `t.co` 规则、新号首月默认 6 条/日与 45～90 秒随机抖动冷却、防隐私路径泄漏、防中途掉线重复发送）后，由登录 `@yushubot` 的浏览器会话立即公开回复，核验送达后调用 `x_reply_guard.py record` 写入 `~/.yushu/xbot-mail/reply-history.jsonl` 并邮件同步；超出配额或遇验证暂停的待回项必须通过 `x_reply_guard.py queue-add` 进入持久化待发队列 `x-reply-queue.json`，供后续轮次续发。
    - **防重 / 防风控 / 防绕过硬护栏**：
      - 回复前必查历史记录与原帖最新评论，严禁重复回复；若维护者个人号（`@xiaoyuboi` / `Chuupiayi`）已完整答复则跳过。
      - `@yushubot` 新号/Graduated Access 阶段单轮巡检最多直发 **2 条**、间隔 ≥ 30 秒，超出部分转草稿待后续轮次或人工发出。

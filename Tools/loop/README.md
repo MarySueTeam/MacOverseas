@@ -18,16 +18,17 @@
   - `.github/workflows/ci.yml` — GitHub Actions `macos-26` 沙盒 CI（只读权限，验证外部 PR 的 `sync-rules`、`build.sh` 全量单测与 `audit_repo.py --ci`）
   - `AGENTS.md` — 产品品味、安全提权与外部 PR 防 RCE 红线、分级放权禁令与升规门禁
   - `.agent/LESSONS.md` — 技术错题本（3 个不同日期复发触发升规）
-  - `Tools/loop/fetch_github_delta.py` — Loop 1 增量拉取脚本（全量分页评论/文件、PR Reviews、CI Check-Runs、自评防回弹、`ack --refresh`）
-  - `Tools/loop/fetch_x_delta.py` — Loop 2 增量采集 + 抗 429 + `@yushubot` 追问 + 待发队列感应脚本
-  - `Tools/loop/x_reply_guard.py` — `@yushubot` 统一护栏（精确 `t.co` 加权 280 字符、防重/日限/冷却、防路径与密钥泄漏、持久化 `x-reply-queue.json` 队列）
-  - `Tools/loop/audit_repo.py` — CI 与 Loop 3 共用的确定性静态审计、发版一致性检查、`LESSONS.md` 计数、残余 worktree 清理与 FAQ 主题聚类工具
+  - `Tools/loop/fetch_github_delta.py` — Loop 1 增量拉取脚本（`fcntl.flock` 文件锁、`snapshot_id` 强匹配 `ack --id --refresh`、自动写 `heartbeat/loop1.json`、全量分页评论/文件、PR Reviews、CI Check-Runs、自评防回弹）
+  - `Tools/loop/fetch_x_delta.py` — Loop 2 增量采集 + 抗 429 + `flock` + `snapshot_id` 强匹配 + `@yushubot` 追问 + 待发队列与悬挂 `sending` 意图感应 + `heartbeat/loop2.json`
+  - `Tools/loop/x_reply_guard.py` — `@yushubot` 统一护栏与两阶段幂等发件箱（`begin-send` / `pending-sends` / `record` / `queue-*`；精确 `t.co` 加权 280 字符、首月 6 条/日上限与 45～90s 随机抖动冷却、`flock`、防路径与密钥泄漏）
+  - `Tools/loop/audit_repo.py` — CI 与 Loop 3 共用的确定性静态审计、发版一致性检查、`LESSONS.md` 计数、残余 worktree 清理、FAQ 主题聚类、`heartbeat/loop3.json` 与空闲速退门控
   - `Tools/loop/install_git_guard.sh` — 一键安装本地 Git `pre-push` 防误推 `main` 钩子（`L-008` 兜底）
   - `Tools/loop/notify_feishu.py` — 飞书邮箱 SMTP / Webhook / `feishu_mcp` 通知分发器
 - **本机私有状态目录（`~/.yushu/macoverseas-loop/`）**：
-  - `github-cursor.json` / `x-cursor.json` / `x-reply-queue.json` / `x-gate-latest.json` — 游标、待发队列与门控快照
+  - `github-cursor.json` / `x-cursor.json` / `x-reply-queue.json` / `x-gate-latest.json` / `dead-letter-x.json` — 游标、待发队列、门控快照与死信熔断状态
+  - `heartbeat/*.json` & `pending-triggers/*.json` — 各 Loop 存活心跳与 Webhook 失败本地回退队列
   - `webhook-config.json`（`0600`）— T3 Webhook URL 与 HMAC-SHA256 密钥
-  - `bin/loop2_x_gate.py` & `bin/mp_to_loop1_bridge.py` — `launchd` 0-Token X 门控与公众号留言自动桥接脚本
+  - `bin/loop2_x_gate.py`、`bin/mp_to_loop1_bridge.py` & `bin/watchdog.py` — `launchd` 0-Token X 门控（带显式 `User-Agent` 防 Cloudflare 1010 + 死信熔断）、公众号留言自动桥接与每小时外部存活监控（Dead Man's Switch，12h 告警去重冷却 + 每日 `@yushubot` 0-Token 探活）
   - `blacklist.json` / `team-identities.json` / `notify-config.json` — 黑名单、内部身份补充与通知配置
   - `manual-inbox.md` — QQ 频道与自动桥接的公众号留言收件箱
   - `drafts/`（`github/`、`x/`、`mp/`）& `reports/` — 回复归档、公众号可审 JSON 草稿与 Loop 3 审计日报

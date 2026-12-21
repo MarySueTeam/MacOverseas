@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -342,7 +343,7 @@ def check_local_ops(root: Path, state_dir: Path, prune_worktrees: bool) -> dict[
                 if any(kw in sample for kw in kws):
                     topic_counter[topic] += 1
 
-    # 5. Check pending X reply queue
+    # 5. Check pending X reply queue & dangling sending intents
     q_data = {}
     qpath = state_dir / "x-reply-queue.json"
     if qpath.exists():
@@ -350,7 +351,15 @@ def check_local_ops(root: Path, state_dir: Path, prune_worktrees: bool) -> dict[
             q_data = json.loads(qpath.read_text(encoding="utf-8"))
         except Exception:
             q_data = {}
-    queued_x = sum(1 for x in q_data.get("items", []) if isinstance(x, dict) and x.get("status") == "queued")
+    q_items = [x for x in q_data.get("items", []) if isinstance(x, dict)]
+    queued_x = sum(1 for x in q_items if x.get("status") == "queued")
+    sending_x = sum(1 for x in q_items if x.get("status") == "sending")
+
+    # 6. Determine whether Loop 3 needs heavy LLM work / build.sh today
+    _, recent_commits, _ = run_git(root, ["log", "origin/main", "--since=24 hours ago", "--oneline"])
+    recent_commit_count = len([l for l in recent_commits.splitlines() if l.strip()])
+    cst_now = datetime.now(timezone(timedelta(hours=8)))
+    is_sunday_cst = cst_now.weekday() == 6
 
     return {
         "ok": True,
@@ -361,9 +370,29 @@ def check_local_ops(root: Path, state_dir: Path, prune_worktrees: bool) -> dict[
         "stale_branches": stale_branches,
         "pruned_branches": pruned_branches,
         "queued_x_replies": queued_x,
+        "pending_sending_x_replies": sending_x,
+        "recent_commits_24h": recent_commit_count,
+        "is_sunday_cst": is_sunday_cst,
         "drafts_analyzed": drafts_total,
         "top_faq_topics": [{"topic": k, "count": v} for k, v in topic_counter.most_common(5)],
     }
+
+
+def write_loop3_heartbeat(state_dir: Path, ok: bool, detail: dict[str, Any]) -> None:
+    hb_path = state_dir / "heartbeat" / "loop3.json"
+    hb_path.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    payload = {
+        "loop": "loop3",
+        "event": "audit_repo",
+        "ok": ok,
+        "timestamp_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp_epoch": now.timestamp(),
+        "detail": detail,
+    }
+    tmp = hb_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(hb_path)
 
 
 def main() -> int:
@@ -395,7 +424,26 @@ def main() -> int:
         "lessons": lessons_res,
     }
     if args.local_ops or args.prune_worktrees:
-        report["local_ops"] = check_local_ops(root, state_dir, args.prune_worktrees)
+        local_ops = check_local_ops(root, state_dir, args.prune_worktrees)
+        needs_deep = (
+            not all_ok
+            or len(lessons_res.get("ready_to_promote", [])) > 0
+            or local_ops["recent_commits_24h"] > 0
+            or local_ops["is_sunday_cst"]
+            or local_ops["pending_sending_x_replies"] > 0
+            or not local_ops["pre_push_hook_installed"]
+        )
+        local_ops["loop3_needs_deep_audit"] = needs_deep
+        report["local_ops"] = local_ops
+        write_loop3_heartbeat(
+            state_dir,
+            ok=all_ok,
+            detail={
+                "recent_commits_24h": local_ops["recent_commits_24h"],
+                "needs_deep_audit": needs_deep,
+                "pruned_worktrees": len(local_ops["pruned_worktrees"]),
+            },
+        )
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if (all_ok or not args.ci) else 1

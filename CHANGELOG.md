@@ -5,6 +5,24 @@ All notable changes to **Mac解锁助手（MacOverseas）** are documented in th
 ## [Unreleased]
 
 ### 更新内容
+- **S0 无人值守可靠性加固（修复 Cloudflare 403/1010 Webhook 拦截 + 外部存活监控 + 并发锁与两阶段幂等 + Loop 自动隐身）**：
+  - **并发覆写与吞消息防线**：`Tools/loop/fetch_github_delta.py` 与 `Tools/loop/fetch_x_delta.py` 新增 `fcntl.flock` 排他锁、`snapshot_id` 强校验（`ack --id <id>` 不匹配时拒绝提交，防止并发 `check` 覆盖快照导致永久漏回）以及 `heartbeat/loop1.json` / `heartbeat/loop2.json` 心跳落盘。
+  - **X `@yushubot` 两阶段幂等发件箱与新号降频**：`Tools/loop/x_reply_guard.py` 新增 `begin-send`（点击 Reply 前原子落盘 `status: "sending"`）与 `pending-sends`（掉线重启先核实再发，杜绝重复回复）、全操作加 `flock`、新号首月默认上限收敛为 `6 条/日` 与 `45～90 秒` 随机抖动冷却。
+  - **Loop 3 确定性心跳与空闲速退**：`Tools/loop/audit_repo.py` 新增 `heartbeat/loop3.json` 写入、悬挂 `sending` 意图巡检与 `loop3_needs_deep_audit` 判定（24h 无新提交、无开放 PR、非周日且静态审计全绿时跳过冗余本地编译）。
+  - **本机门控与 0-Token 外部 Watchdog（私有 `~/.yushu/macoverseas-loop/bin/`）**：修复 `loop2_x_gate.py` / `mp_to_loop1_bridge.py` 因缺 `User-Agent` 触发 Cloudflare `403 (1010)` 的线上故障，补充单实例锁、连续 3 次未 `ack` 死信熔断、`pending-triggers` 失败回退与每小时外部 Watchdog（监控心跳超期、`launchctl` 非零退出、死信与每日 `@yushubot` 0-Token 探活）；三条 Loop 跑完自动 `settle` 收起线程。
+
+### 修改内容
+- `Tools/loop/fetch_github_delta.py`、`Tools/loop/fetch_x_delta.py`、`Tools/loop/x_reply_guard.py`、`Tools/loop/audit_repo.py`、`AGENTS.md`、`Tools/loop/README.md`、`CHANGELOG.md`：落地并发锁、`snapshot_id` 校验、两阶段幂等发件箱、新号限频、心跳写入与空闲速退逻辑。
+
+### 原因与踩坑
+- 实查线上日志发现 `loop2_x_gate.py` 用 Python `urllib` 默认 `User-Agent` 请求 Webhook 中继服务被 Cloudflare 1010 拦截返回 `HTTP 403`，且因缺外部存活监控未能及时告警；同时交叉评审定位出 `ack` 无 `snapshot_id` 校验与 X 发送缺两阶段幂等在并发/掉线场景下可能丢消息或重复回复，本轮一并根治。
+
+### 验证方式
+- 运行隔离沙盒单测（验证 `snapshot_id` 不匹配拦截、`begin-send` → `pending-sends` → `record` 两阶段幂等、每日 6 条上限与路径防泄漏）、实测 `loop2_x_gate.py` 触发 Loop 2 Webhook 返回 `202 OK`（Cloudflare 1010 彻底消除）、`watchdog.py --dry-run`、本地 `audit_repo.py --ci --local-ops` 及云端 `macos-26` CI 全量绿灯。
+
+---
+
+### 更新内容
 - **修复国行区码解锁遇到恢复模式双闸门未放行（`bputil: 3rd Party Kexts Status: Disabled` / SIP）时静默跳回 3 步弹窗、无报错原因与日志入口的循环卡点（Refs #10）**：
   - `RegionSpoofParser.classify` 精准区分两道独立恢复模式闸门：仅执行 `csrutil enable --without kext` 但未在「启动安全性实用工具」勾选「降低安全性 → 允许第三方内核扩展」（`3rd Party Kexts: Disabled` / `auxiliary extensions not allowed`），以及 SIP 仍强制校验 kext 签名（修改安全策略会重置 SIP），并提供三语紧凑诊断提示。
   - `AppDelegate.presentRegionSpoofOutcome` 不再丢弃 `.needsRecoveryMode` 的 `summary` 与 `log` 静默跳回 3 步引导页，改为先通过统一 `showNotice` 弹窗明确告知被拦住的具体原因，并提供「查看恢复模式 3 步」与「查看日志」入口；同步将 3 步引导页底部按钮由易引起误解的「已放行 SIP？直接尝试一键安装」等长替换为「已完成上述 2 步？直接一键安装」（中/日/英三语零增高、零截断）。
