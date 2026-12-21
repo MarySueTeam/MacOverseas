@@ -1320,7 +1320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             250, 232, 212, 34
         )
         body.place(
-            LaunchActionButton(L("已放行 SIP？直接尝试一键安装", ja: "SIP 許可済み？そのまま導入を試す", en: "SIP Already Set? Install Now"), symbol: "bolt.shield") { [weak self] _ in
+            LaunchActionButton(L("已完成上述 2 步？直接一键安装", ja: "手順 1・2 完了済み？直接導入する", en: "Steps 1–2 Done? Install Now"), symbol: "bolt.shield") { [weak self] _ in
                 self?.confirmAndRunRegionSpoof(.install, for: scenario)
             },
             108, 270, 270, 24
@@ -1434,115 +1434,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busyOperation = false
-                switch outcome {
-                case .cancelled:
-                    self.dismissOverlay()
-                case .succeeded(let summary, let log):
-                    let detailText = wasChinaTrack
-                        ? summary + L(" 如系统设置仍显示千问（27.3+），重启 1 次 Mac 后重进设置即可自动重置为 ChatGPT。", ja: " macOS 27.3 以降で設定に Qwen が残る場合は、Mac を 1 回再起動して設定を開き直すと ChatGPT へ切り替わります。", en: " If System Settings still shows Qwen (macOS 27.3+), restart your Mac once and reopen Settings to reset it to ChatGPT.")
-                        : summary
-                    self.showNotice(
-                        title: L("已完成！", ja: "完了しました！", en: "All Done!"),
-                        details: detailText,
-                        glyph: "checkmark.circle.fill",
-                        tint: .systemGreen,
-                        primaryTitle: L("刷新启动台", ja: "ホームを再診断", en: "Refresh Launchpad"),
-                        primaryAction: { [weak self] in self?.refreshAll() },
-                        secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
-                        secondaryAction: { [weak self] in self?.showDocument(title: L("执行日志", ja: "実行ログ", en: "Execution Log"), text: log) }
-                    )
-                case .needsPrivacyApproval(_, let log):
-                    self.showNotice(
-                        title: L("请去系统设置批准系统扩展", ja: "システム設定で拡張機能を許可", en: "Approve System Extension"),
-                        details: Self.privacyApprovalNoticeDetails(),
-                        glyph: "hand.raised.fill",
-                        tint: .systemOrange,
-                        primaryTitle: L("打开隐私与安全性", ja: "プライバシー設定を開く", en: "Open Privacy Settings"),
-                        primaryAction: { [weak self] in
-                            self?.recheckOnReturn = scenario
-                            self?.openExternalURL("x-apple.systempreferences:com.apple.preference.security?General")
-                        },
-                        secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
-                        secondaryAction: { [weak self] in self?.showDocument(title: L("执行日志", ja: "実行ログ", en: "Execution Log"), text: log) }
-                    )
-                case .needsRecoveryMode(_, _):
-                    self.showRecoveryModeGuideModal(for: scenario ?? .appleIntelligence)
-                case .needsReboot(let summary, let log):
-                    self.showNotice(
-                        title: L("已就绪，请重启 Mac", ja: "準備完了・Mac を再起動", en: "Ready — Restart Your Mac"),
-                        details: summary,
-                        glyph: "restart.circle.fill",
-                        tint: .systemGreen,
-                        primaryTitle: L("知道了", ja: "了解", en: "Got It"),
-                        primaryAction: { [weak self] in self?.refreshAll() },
-                        secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
-                        secondaryAction: { [weak self] in self?.showDocument(title: L("执行日志", ja: "実行ログ", en: "Execution Log"), text: log) }
-                    )
-                case .needsEligibilityUnlock(let summary, let lockedFiles, let hasSystemImmutable, let log):
-                    let unlockCmd = EligibilityUnlockCommandBuilder.shellCommand(
-                        for: lockedFiles,
-                        includeSystemFlag: hasSystemImmutable
-                    )
-                    if !hasSystemImmutable && command != .unlockAndRefresh {
-                        self.showNotice(
-                            title: L("检测到旧方案资格文件锁（uchg）", ja: "旧方式の資格ファイルロック（uchg）を検出", en: "Eligibility File Locked (uchg)"),
-                            details: summary,
-                            glyph: "lock.open.fill",
-                            tint: .systemOrange,
-                            primaryTitle: L("一键解锁并刷新资格", ja: "ロック解除して更新", en: "Unlock & Refresh"),
-                            primaryAction: { [weak self] in
-                                self?.executeRegionSpoof(.unlockAndRefresh, for: scenario)
-                            },
-                            secondaryTitle: L("复制解锁命令", ja: "解除コマンドをコピー", en: "Copy Unlock Cmd"),
-                            secondaryAction: { [weak self] in
-                                _ = self?.copyToPasteboard(unlockCmd)
-                                self?.showNotice(
-                                    title: L("已复制解锁命令", ja: "解除コマンドをコピーしました", en: "Unlock Command Copied"),
-                                    details: Self.copiedEligibilityUnlockDetails(for: unlockCmd, lockedCount: lockedFiles.count),
-                                    glyph: "terminal.fill",
-                                    tint: .controlAccentColor,
-                                    primaryTitle: L("知道了", ja: "了解", en: "Got It"),
-                                    secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
-                                    secondaryAction: { [weak self] in self?.showDocument(title: L("错误日志", ja: "エラーログ", en: "Error Log"), text: log) }
-                                )
-                            }
-                        )
-                    } else {
-                        self.showNotice(
-                            title: hasSystemImmutable
-                                ? L("资格文件带有系统锁（schg）", ja: "資格ファイルにシステムロック（schg）あり", en: "System Lock Detected (schg)")
-                                : L("资格文件仍处于锁定状态", ja: "資格ファイルがロックされたままです", en: "Eligibility File Still Locked"),
-                            details: summary,
-                            glyph: "lock.shield.fill",
-                            tint: .systemRed,
-                            primaryTitle: L("复制解锁命令", ja: "解除コマンドをコピー", en: "Copy Unlock Cmd"),
-                            primaryAction: { [weak self] in
-                                _ = self?.copyToPasteboard(unlockCmd)
-                                self?.showNotice(
-                                    title: L("已复制解锁命令", ja: "解除コマンドをコピーしました", en: "Unlock Command Copied"),
-                                    details: Self.copiedEligibilityUnlockDetails(for: unlockCmd, lockedCount: lockedFiles.count),
-                                    glyph: "terminal.fill",
-                                    tint: .controlAccentColor,
-                                    primaryTitle: L("知道了", ja: "了解", en: "Got It")
-                                )
-                            },
+                self.presentRegionSpoofOutcome(outcome, command: command, for: scenario, wasChinaTrack: wasChinaTrack)
+            }
+        }
+    }
+
+    func presentRegionSpoofOutcome(
+        _ outcome: RegionSpoofOutcome,
+        command: RegionSpoofCommand,
+        for scenario: ScenarioID?,
+        wasChinaTrack: Bool
+    ) {
+        switch outcome {
+        case .cancelled:
+            dismissOverlay()
+        case .succeeded(let summary, let log):
+            let detailText = wasChinaTrack
+                ? summary + L(" 如系统设置仍显示千问（27.3+），重启 1 次 Mac 后重进设置即可自动重置为 ChatGPT。", ja: " macOS 27.3 以降で設定に Qwen が残る場合は、Mac を 1 回再起動して設定を開き直すと ChatGPT へ切り替わります。", en: " If System Settings still shows Qwen (macOS 27.3+), restart your Mac once and reopen Settings to reset it to ChatGPT.")
+                : summary
+            showNotice(
+                title: L("已完成！", ja: "完了しました！", en: "All Done!"),
+                details: detailText,
+                glyph: "checkmark.circle.fill",
+                tint: .systemGreen,
+                primaryTitle: L("刷新启动台", ja: "ホームを再診断", en: "Refresh Launchpad"),
+                primaryAction: { [weak self] in self?.refreshAll() },
+                secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
+                secondaryAction: { [weak self] in self?.showDocument(title: L("执行日志", ja: "実行ログ", en: "Execution Log"), text: log) }
+            )
+        case .needsPrivacyApproval(_, let log):
+            showNotice(
+                title: L("请去系统设置批准系统扩展", ja: "システム設定で拡張機能を許可", en: "Approve System Extension"),
+                details: Self.privacyApprovalNoticeDetails(),
+                glyph: "hand.raised.fill",
+                tint: .systemOrange,
+                primaryTitle: L("打开隐私与安全性", ja: "プライバシー設定を開く", en: "Open Privacy Settings"),
+                primaryAction: { [weak self] in
+                    self?.recheckOnReturn = scenario
+                    self?.openExternalURL("x-apple.systempreferences:com.apple.preference.security?General")
+                },
+                secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
+                secondaryAction: { [weak self] in self?.showDocument(title: L("执行日志", ja: "実行ログ", en: "Execution Log"), text: log) }
+            )
+        case .needsRecoveryMode(let summary, let log):
+            showNotice(
+                title: L("恢复模式设置尚未就绪", ja: "リカバリ設定が未完了です", en: "Recovery Setup Incomplete"),
+                details: summary,
+                glyph: "exclamationmark.shield.fill",
+                tint: .systemOrange,
+                primaryTitle: L("查看恢复模式 3 步", ja: "リカバリ手順を見る", en: "View 3-Step Guide"),
+                primaryAction: { [weak self] in
+                    self?.showRecoveryModeGuideModal(for: scenario ?? .appleIntelligence)
+                },
+                secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
+                secondaryAction: { [weak self] in
+                    self?.showDocument(title: L("执行日志", ja: "実行ログ", en: "Execution Log"), text: log)
+                }
+            )
+        case .needsReboot(let summary, let log):
+            showNotice(
+                title: L("已就绪，请重启 Mac", ja: "準備完了・Mac を再起動", en: "Ready — Restart Your Mac"),
+                details: summary,
+                glyph: "restart.circle.fill",
+                tint: .systemGreen,
+                primaryTitle: L("知道了", ja: "了解", en: "Got It"),
+                primaryAction: { [weak self] in self?.refreshAll() },
+                secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
+                secondaryAction: { [weak self] in self?.showDocument(title: L("执行日志", ja: "実行ログ", en: "Execution Log"), text: log) }
+            )
+        case .needsEligibilityUnlock(let summary, let lockedFiles, let hasSystemImmutable, let log):
+            let unlockCmd = EligibilityUnlockCommandBuilder.shellCommand(
+                for: lockedFiles,
+                includeSystemFlag: hasSystemImmutable
+            )
+            if !hasSystemImmutable && command != .unlockAndRefresh {
+                showNotice(
+                    title: L("检测到旧方案资格文件锁（uchg）", ja: "旧方式の資格ファイルロック（uchg）を検出", en: "Eligibility File Locked (uchg)"),
+                    details: summary,
+                    glyph: "lock.open.fill",
+                    tint: .systemOrange,
+                    primaryTitle: L("一键解锁并刷新资格", ja: "ロック解除して更新", en: "Unlock & Refresh"),
+                    primaryAction: { [weak self] in
+                        self?.executeRegionSpoof(.unlockAndRefresh, for: scenario)
+                    },
+                    secondaryTitle: L("复制解锁命令", ja: "解除コマンドをコピー", en: "Copy Unlock Cmd"),
+                    secondaryAction: { [weak self] in
+                        _ = self?.copyToPasteboard(unlockCmd)
+                        self?.showNotice(
+                            title: L("已复制解锁命令", ja: "解除コマンドをコピーしました", en: "Unlock Command Copied"),
+                            details: Self.copiedEligibilityUnlockDetails(for: unlockCmd, lockedCount: lockedFiles.count),
+                            glyph: "terminal.fill",
+                            tint: .controlAccentColor,
+                            primaryTitle: L("知道了", ja: "了解", en: "Got It"),
                             secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
                             secondaryAction: { [weak self] in self?.showDocument(title: L("错误日志", ja: "エラーログ", en: "Error Log"), text: log) }
                         )
                     }
-                case .failed(let message, let log):
-                    self.showNotice(
-                        title: L("未能完成", ja: "完了できませんでした", en: "Action Failed"),
-                        details: message,
-                        glyph: "exclamationmark.triangle.fill",
-                        tint: .systemRed,
-                        primaryTitle: L("查看完整日志", ja: "詳細ログを表示", en: "View Full Log"),
-                        primaryAction: { [weak self] in self?.showDocument(title: L("错误日志", ja: "エラーログ", en: "Error Log"), text: log) },
-                        secondaryTitle: L("关闭", ja: "閉じる", en: "Close"),
-                        secondaryAction: { [weak self] in self?.dismissOverlay() }
-                    )
-                }
+                )
+            } else {
+                showNotice(
+                    title: hasSystemImmutable
+                        ? L("资格文件带有系统锁（schg）", ja: "資格ファイルにシステムロック（schg）あり", en: "System Lock Detected (schg)")
+                        : L("资格文件仍处于锁定状态", ja: "資格ファイルがロックされたままです", en: "Eligibility File Still Locked"),
+                    details: summary,
+                    glyph: "lock.shield.fill",
+                    tint: .systemRed,
+                    primaryTitle: L("复制解锁命令", ja: "解除コマンドをコピー", en: "Copy Unlock Cmd"),
+                    primaryAction: { [weak self] in
+                        _ = self?.copyToPasteboard(unlockCmd)
+                        self?.showNotice(
+                            title: L("已复制解锁命令", ja: "解除コマンドをコピーしました", en: "Unlock Command Copied"),
+                            details: Self.copiedEligibilityUnlockDetails(for: unlockCmd, lockedCount: lockedFiles.count),
+                            glyph: "terminal.fill",
+                            tint: .controlAccentColor,
+                            primaryTitle: L("知道了", ja: "了解", en: "Got It")
+                        )
+                    },
+                    secondaryTitle: L("查看日志", ja: "ログを表示", en: "View Log"),
+                    secondaryAction: { [weak self] in self?.showDocument(title: L("错误日志", ja: "エラーログ", en: "Error Log"), text: log) }
+                )
             }
+        case .failed(let message, let log):
+            showNotice(
+                title: L("未能完成", ja: "完了できませんでした", en: "Action Failed"),
+                details: message,
+                glyph: "exclamationmark.triangle.fill",
+                tint: .systemRed,
+                primaryTitle: L("查看完整日志", ja: "詳細ログを表示", en: "View Full Log"),
+                primaryAction: { [weak self] in self?.showDocument(title: L("错误日志", ja: "エラーログ", en: "Error Log"), text: log) },
+                secondaryTitle: L("关闭", ja: "閉じる", en: "Close"),
+                secondaryAction: { [weak self] in self?.dismissOverlay() }
+            )
         }
     }
 

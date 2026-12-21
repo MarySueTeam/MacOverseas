@@ -5,6 +5,25 @@ All notable changes to **Mac解锁助手（MacOverseas）** are documented in th
 ## [Unreleased]
 
 ### 更新内容
+- **修复国行区码解锁遇到恢复模式双闸门未放行（`bputil: 3rd Party Kexts Status: Disabled` / SIP）时静默跳回 3 步弹窗、无报错原因与日志入口的循环卡点（Refs #10）**：
+  - `RegionSpoofParser.classify` 精准区分两道独立恢复模式闸门：仅执行 `csrutil enable --without kext` 但未在「启动安全性实用工具」勾选「降低安全性 → 允许第三方内核扩展」（`3rd Party Kexts: Disabled` / `auxiliary extensions not allowed`），以及 SIP 仍强制校验 kext 签名（修改安全策略会重置 SIP），并提供三语紧凑诊断提示。
+  - `AppDelegate.presentRegionSpoofOutcome` 不再丢弃 `.needsRecoveryMode` 的 `summary` 与 `log` 静默跳回 3 步引导页，改为先通过统一 `showNotice` 弹窗明确告知被拦住的具体原因，并提供「查看恢复模式 3 步」与「查看日志」入口；同步将 3 步引导页底部按钮由易引起误解的「已放行 SIP？直接尝试一键安装」等长替换为「已完成上述 2 步？直接一键安装」（中/日/英三语零增高、零截断）。
+
+### 修改内容
+- `Sources/BuiltInEngines.swift`（`HIGH-RISK`）：`RegionSpoofParser.classify` 区分 `bputil` 启动策略未放行第三方 kext 与 SIP 仍强制签名两种 `.needsRecoveryMode` 三语诊断摘要。
+- `Sources/main.swift`：抽出 `presentRegionSpoofOutcome`，将 `.needsRecoveryMode` 改为展示带具体原因、`查看恢复模式 3 步` 与 `查看日志` 的 `showNotice` 弹窗，并把 3 步引导底部按钮文案替换为明确覆盖第 1～2 步的三语短句。
+- `Tests/LaunchpadTests.swift`（`HIGH-RISK`）：新增 `3rd Party Kexts: Disabled`、`auxiliary extensions not allowed` 与 SIP 阻断的三语解析、弹窗高度防溢出及真实 AppKit 弹窗按钮零截断与日志查看回归单测。
+- `CHANGELOG.md`：记录本轮修复、根因与验证方式。
+
+### 原因与踩坑
+- 社区 Issue #10 反馈：用户解除旧方案 `uchg` 锁并在恢复模式执行 `csrutil enable --without kext` 后，零 `sudo` 体检因无法调用需 root 的 `bputil -d` 而判定 SIP 已就绪并展示「一键安装国行区码解锁」；点击输入密码后 `install.sh` 检测到 `bputil: 3rd Party Kexts Status: Disabled` 退出，但 `Sources/main.swift` 原逻辑 `case .needsRecoveryMode(_, _):` 丢弃了原因与日志并静默弹回 3 步引导页，导致用户反复点「已放行 SIP？直接尝试一键安装」陷入死循环且不知缺少了「启动安全性实用工具」步骤。
+
+### 验证方式
+- 运行 `bash build.sh /tmp/MacOverseas-issue-10.app`（全量规则同步、核心/Swift↔JS、QwenBridge 环回 TLS、Launchpad 三语弹窗/按钮零截断回归单测与 Universal 2 验签）及 `python3 Tools/loop/audit_repo.py --ci` 全通过。
+
+---
+
+### 更新内容（前序记录 · Loop v2）
 - **升级 MacOverseas 三条维护 Loop 至 v2（外部 PR 沙盒 CI 隔离 + 真 0-Token 事件驱动 + 采集/队列补漏 + 确定性自动运维）**：
   - **P0 安全加固（防外部 PR 宿主机 RCE + 防误推 `main` + 防 Prompt Injection）**：新增 GitHub Actions `macos-26` 沙盒 CI（`.github/workflows/ci.yml`，只读 `contents: read` 权限），外部社区 Fork PR 统一交由 CI 执行 `build.sh` 与 `audit_repo.py --ci`，严禁 Loop 在宿主机直接执行未审外部代码；将 `Tests/**`、`Tools/**`、`.github/**` 纳入 `HIGH-RISK`；新增 `Tools/loop/install_git_guard.sh` 本地 `pre-push` 钩子配合 GitHub `main` 分支保护双重兜底（`L-008`）；在采集输出与 Loop 1/2/3 规范中明确外部不可信输入防注入隔离。
   - **P1 真 0-Token 事件驱动与采集脚本 6 项修复**：

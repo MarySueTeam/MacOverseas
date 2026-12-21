@@ -44,8 +44,38 @@ import QuartzCore
         if case .needsPrivacyApproval = RegionSpoofParser.classify(command: .install, exitCode: 0, rawOutput: "kext 需要你先手动批准一次\ncom.local.RegionSpoof 被阻止") {} else {
             fatalError("expected needsPrivacyApproval")
         }
-        if case .needsRecoveryMode = RegionSpoofParser.classify(command: .install, exitCode: 1, rawOutput: "当前 SIP 配置仍强制 kext 签名") {} else {
-            fatalError("expected needsRecoveryMode")
+        let sipBlockedLog = "✗ 当前 SIP 配置仍强制 kext 签名 —— ad-hoc kext 无法加载。"
+        let bootPolicyBlockedLog = "✗ 本地启动策略未允许第三方 kext(bputil: 3rd Party Kexts Status: Disabled)。"
+        let auxBlockedLog = "! kext 加载被启动策略拦住(第三方 kext 未允许):\nError: auxiliary extensions not allowed"
+        let measureRecoveryNoticeHeight: (String) -> CGFloat = { text in
+            let tf = NSTextField(wrappingLabelWithString: text)
+            tf.font = .systemFont(ofSize: 12.5, weight: .regular)
+            return ceil(tf.sizeThatFits(NSSize(width: 362, height: 400)).height)
+        }
+        for (lang, policyNeedle, sipNeedle) in [
+            (AppLanguage.zhHans, "启动安全性实用工具", "重置 SIP"),
+            (AppLanguage.ja, "起動セキュリティユーティリティ", "リセットされます"),
+            (AppLanguage.en, "Startup Security Utility", "resets SIP"),
+        ] {
+            AppLanguageManager.withLanguage(lang) {
+                if case .needsRecoveryMode(let summary, _) = RegionSpoofParser.classify(command: .install, exitCode: 1, rawOutput: bootPolicyBlockedLog) {
+                    precondition(summary.contains("3rd Party Kexts: Disabled") && summary.contains(policyNeedle), "boot policy summary missing key guidance in \(lang): \(summary)")
+                    precondition(measureRecoveryNoticeHeight(summary) <= 136, "boot policy summary overflows showNotice in \(lang): \(measureRecoveryNoticeHeight(summary))px")
+                } else {
+                    fatalError("expected needsRecoveryMode for bputil boot policy block in \(lang)")
+                }
+                if case .needsRecoveryMode(let auxSummary, _) = RegionSpoofParser.classify(command: .install, exitCode: 0, rawOutput: auxBlockedLog) {
+                    precondition(auxSummary.contains("3rd Party Kexts: Disabled") && auxSummary.contains(policyNeedle), "aux extension block must route to boot policy guidance in \(lang)")
+                } else {
+                    fatalError("expected needsRecoveryMode for auxiliary extensions not allowed in \(lang)")
+                }
+                if case .needsRecoveryMode(let sipSummary, _) = RegionSpoofParser.classify(command: .install, exitCode: 1, rawOutput: sipBlockedLog) {
+                    precondition(sipSummary.contains("csrutil enable --without kext") && sipSummary.contains(sipNeedle), "SIP summary missing key guidance in \(lang): \(sipSummary)")
+                    precondition(measureRecoveryNoticeHeight(sipSummary) <= 136, "SIP summary overflows showNotice in \(lang): \(measureRecoveryNoticeHeight(sipSummary))px")
+                } else {
+                    fatalError("expected needsRecoveryMode for SIP block in \(lang)")
+                }
+            }
         }
         if case .succeeded = RegionSpoofParser.classify(command: .install, exitCode: 0, rawOutput: "Apple 智能已开启! GREYMATTER=4") {} else {
             fatalError("expected succeeded")
@@ -1582,6 +1612,44 @@ import QuartzCore
             click("OK")
         } else {
             fatalError("expected English localized portConflict outcome")
+        }
+
+        // Issue #10 follow-up: .needsRecoveryMode must surface gate-specific notice + View Log instead of silently looping back to the 3-step modal
+        for (lang, guideBtnTitle, logBtnTitle, modalRetryTitle, closeTitle, summaryNeedle) in [
+            (AppLanguage.zhHans, "查看恢复模式 3 步", "查看日志", "已完成上述 2 步？直接一键安装", "关闭", "3rd Party Kexts: Disabled"),
+            (AppLanguage.ja, "リカバリ手順を見る", "ログを表示", "手順 1・2 完了済み？直接導入する", "閉じる", "3rd Party Kexts: Disabled"),
+            (AppLanguage.en, "View 3-Step Guide", "View Log", "Steps 1–2 Done? Install Now", "Close", "3rd Party Kexts: Disabled"),
+        ] {
+            AppLanguageManager.withLanguage(lang) {
+                let bputilLog = "✗ 本地启动策略未允许第三方 kext(bputil: 3rd Party Kexts Status: Disabled)。"
+                let outcome = RegionSpoofParser.classify(command: .install, exitCode: 1, rawOutput: bputilLog)
+                app.presentRegionSpoofOutcome(outcome, command: .install, for: .appleIntelligence, wasChinaTrack: false)
+                guard let body = app.overlay?.body else { fatalError("expected recovery-blocked notice overlay in \(lang)") }
+                let fields = collectSubviews(of: NSTextField.self, inside: body)
+                precondition(fields.contains { $0.stringValue.contains(summaryNeedle) }, "recovery-blocked notice must show specific boot-policy reason in \(lang)")
+                let guideBtn = findButton(guideBtnTitle, inside: body)
+                let logBtn = findButton(logBtnTitle, inside: body)
+                precondition(guideBtn != nil && logBtn != nil, "recovery-blocked notice must expose guide + View Log buttons in \(lang)")
+                for btn in [guideBtn!, logBtn!] {
+                    let font = btn.font ?? NSFont.systemFont(ofSize: 13, weight: .medium)
+                    let tw = ceil((btn.title as NSString).size(withAttributes: [.font: font]).width)
+                    precondition(tw <= btn.frame.width - 14, "recovery-blocked notice button truncated in \(lang): '\(btn.title)' \(tw)px > \(btn.frame.width - 14)px")
+                }
+                logBtn!.performClick(nil)
+                guard let docBody = app.overlay?.body else { fatalError("expected log document overlay after clicking View Log in \(lang)") }
+                let textViews = collectSubviews(of: NSTextView.self, inside: docBody)
+                precondition(textViews.first?.string.contains("3rd Party Kexts Status: Disabled") == true, "View Log must display full bputil rejection log in \(lang)")
+
+                app.presentRegionSpoofOutcome(outcome, command: .install, for: .appleIntelligence, wasChinaTrack: false)
+                findButton(guideBtnTitle, inside: app.overlay!.body)!.performClick(nil)
+                guard let guideBody = app.overlay?.body else { fatalError("expected recovery guide modal after clicking guide button in \(lang)") }
+                let retryBtn = findButton(modalRetryTitle, inside: guideBody)
+                precondition(retryBtn != nil, "recovery guide modal must clarify both Steps 1-2 in \(lang)")
+                let retryFont = retryBtn!.font ?? NSFont.systemFont(ofSize: 12.5, weight: .medium)
+                let retryTW = ceil((retryBtn!.title as NSString).size(withAttributes: [.font: retryFont]).width)
+                precondition(retryTW <= retryBtn!.frame.width - 28, "recovery guide retry button truncated in \(lang): '\(retryBtn!.title)' \(retryTW)px > \(retryBtn!.frame.width - 28)px")
+                click(closeTitle)
+            }
         }
 
         click("EN")
