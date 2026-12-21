@@ -2,7 +2,21 @@
 
 All notable changes to **Mac解锁助手（MacOverseas）** are documented in this file.
 
-## [Unreleased]
+## [1.3.2] - 2026-12-21
+
+### 更新内容
+- **正式发布 `v1.3.2`（build 10）正式版并撤除千问桥接公开测试公告**：升级 `Info.plist` 与 `Sources/NetworkProber.swift` 至 `1.3.2`（build `10`），运行 `swift Tools/make-download-btn.swift` 重渲中/日/英三语 `v1.3.2` 液态玻璃下载主按钮（`assets/btn-download{,-ja,-en}.png`），同步三语 `README` 版本徽章、Universal 2 DMG 下载直链与 SHA-256 校验命令，并撤除三语 `README` 顶部千问桥接「公开测试版」横幅（完成全量 P0/P1 安全与稳定性加固后正式转正）。
+
+### 修改内容
+- `Info.plist`、`Sources/NetworkProber.swift`、`assets/btn-download{,-ja,-en}.png`、`README.md`、`README.ja.md`、`README.en.md`、`CHANGELOG.md`：升版至 `1.3.2`（build `10`）、撤除公开测试公告、重渲三语下载按钮图并同步发版文档。
+
+### 原因与踩坑
+- 遵循 `L-003` 发版一致性防线，在升版同轮重渲三语 `@3x` 下载按钮并核验 `Info.plist`、`NetworkProber.swift`、三语 `README` 与 3 份 Release 附件（`.dmg` / `.zip` / `SHA256.txt`）完全一致。
+
+### 验证方式
+- 运行 `swift Tools/make-download-btn.swift`、`node --check docs/engine.js docs/app.js docs/rules.generated.js`、`bash build.sh /tmp/MacOverseas-v1.3.2-verify.app`、`bash Tools/package.sh /tmp/MacOverseas-v1.3.2-release` 与 `python3 Tools/loop/audit_repo.py --ci` 全量通过。
+
+---
 
 ### 更新内容
 - **新增 macOS 27.3+ 国行萌新「两条 AI 路线怎么选」按需对比引导（零首次启动强弹、三语防截断）**：
